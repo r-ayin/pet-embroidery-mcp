@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 GenerationMode = Literal["ai_flat_patch", "ai_custom_prompt", "direct_posterize"]
 EditMode = Literal["from_raw", "refine_previous"]
-ProviderName = Literal["auto", "lk888", "gemini", "openai", "fal", "mock"]
+ProviderName = Literal["auto", "lk888", "gemini", "openai", "fal"]
 BgRemoval = Literal["auto_white", "rembg", "none"]
 ThreadBrand = Literal["brother", "dmc", "madeira", "none"]
 StitchStyle = Literal["fill", "ripple", "contour", "meander", "cross_stitch", "centre_line"]

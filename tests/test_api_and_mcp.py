@@ -46,7 +46,7 @@ def test_upload_start_revise_export_end_to_end(client: TestClient, photo_bytes: 
     payload = {
         "image_source": asset["asset_id"],
         "generation_mode": "ai_flat_patch",
-        "provider": "mock",
+        "provider": "lk888",
         "style_preset": "flat_patch",
         "max_colors": 4,
         "width_mm": 55.0,
@@ -221,9 +221,26 @@ async def test_mcp_registers_nine_tools_and_ui_resource(settings: Settings, serv
     assert "IDENTITY LOCK" in guide_payload["default_prompt"]["text"]
     assert ".env" in guide_payload["secret_policy"]["env_file"]
     matrix = guide_payload["provider_setup"]["key_matrix"]
-    assert {row["provider"] for row in matrix} == {"lk888", "gemini", "openai", "fal", "mock"}
+    assert {row["provider"] for row in matrix} == {"lk888", "gemini", "openai", "fal"}
     assert matrix[0]["required_env"] == ["LK888_API_KEY"]
     assert "LK888_API_KEY" in guide_payload["provider_setup"]["env_template"]
+
+
+def test_service_refuses_to_start_without_image_provider(tmp_path: Path):
+    from app.config import Settings
+    from app.providers.base import ProviderUnavailable
+    from app.services import EmbroideryService
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        allow_local_paths=True,
+        allow_fallback_digitizer=True,
+        public_base_url="http://testserver",
+    )
+    settings.ensure_directories()
+    with pytest.raises(ProviderUnavailable):
+        EmbroideryService(settings)
 
 
 def test_mcp_streamable_http_handshake(tmp_path: Path):

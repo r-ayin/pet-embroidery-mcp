@@ -1,8 +1,9 @@
 """Provider registry.
 
-Resolution order for provider="auto": Gemini -> OpenAI -> fal -> mock.
-A named provider without credentials raises ProviderUnavailable instead of
-silently producing different artwork, which keeps revision caches honest.
+Resolution order for provider="auto": lk888 -> gemini -> openai -> fal.
+There is deliberately no offline fallback: without at least one configured image
+provider the service refuses to start, so a missing key can never silently produce
+different artwork.
 """
 
 from __future__ import annotations
@@ -20,7 +21,6 @@ from app.providers.base import (
 from app.providers.fal_provider import FalProvider
 from app.providers.gemini_provider import GeminiProvider
 from app.providers.lk888_provider import Lk888Provider
-from app.providers.mock_provider import MockProvider
 from app.providers.openai_provider import OpenAIProvider
 
 log = logging.getLogger(__name__)
@@ -30,8 +30,26 @@ PROVIDER_CLASSES: dict[str, type[ImageProvider]] = {
     "gemini": GeminiProvider,
     "openai": OpenAIProvider,
     "fal": FalProvider,
-    "mock": MockProvider,
 }
+
+
+def configured_provider_ids(settings: Any) -> list[str]:
+    """Return configured provider ids in the same order used by auto."""
+
+    return [provider_id for provider_id, cls in PROVIDER_CLASSES.items() if cls(settings).is_configured()]
+
+
+def require_image_provider(settings: Any) -> list[str]:
+    """Refuse to start without an image provider. No offline fallback."""
+
+    configured = configured_provider_ids(settings)
+    if not configured:
+        raise ProviderUnavailable(
+            "No image provider configured. Set LK888_API_KEY, GEMINI_API_KEY, "
+            "OPENAI_API_KEY or FAL_KEY in the project .env, then restart. "
+            "This server does not run without an image provider."
+        )
+    return configured
 
 
 def provider_status(settings: Any) -> list[dict[str, Any]]:
@@ -47,7 +65,7 @@ def provider_status(settings: Any) -> list[dict[str, Any]]:
                 "note": (
                     "已就绪"
                     if provider.is_configured()
-                    else "缺少凭证或可选 SDK，仍可使用离线兜底"
+                    else "缺少凭证或可选 SDK；配置 Key 后才能启动/使用"
                 ),
             }
         )
@@ -67,13 +85,15 @@ def resolve_provider(name: str, settings: Any) -> ImageProvider:
             if provider.is_configured():
                 log.info("provider auto-resolved to %s", provider_id)
                 return provider
-        log.info("no paid image provider configured; falling back to mock provider")
-        return MockProvider(settings)
+        raise ProviderUnavailable(
+            "No image provider configured. Set LK888_API_KEY, GEMINI_API_KEY, "
+            "OPENAI_API_KEY or FAL_KEY in the project .env, then restart."
+        )
     if requested not in PROVIDER_CLASSES:
         raise ProviderUnavailable(f"unknown provider {requested!r}; choose from {sorted(PROVIDER_CLASSES)}")
     provider = PROVIDER_CLASSES[requested](settings)
     if not provider.is_configured():
         raise ProviderUnavailable(
-            f"provider {requested!r} is not configured; set its API key or choose provider='mock'"
+            f"provider {requested!r} is not configured; set its API key in .env and restart"
         )
     return provider

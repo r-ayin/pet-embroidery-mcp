@@ -32,7 +32,7 @@ recomputed and what was free.
 flowchart LR
     A[Pet photo] -->|upload / URL / local path| B[Asset store<br/>SQLite + data/assets]
     B --> C{generation_mode}
-    C -->|ai_flat_patch / ai_custom_prompt| S1[Stage 1<br/>AI stylization<br/>lk888 · Gemini · OpenAI · fal · mock]
+    C -->|ai_flat_patch / ai_custom_prompt| S1[Stage 1<br/>AI stylization<br/>lk888 · Gemini · OpenAI · fal]
     C -->|direct_posterize| S2
     S1 -->|stage1_art.png| S2[Stage 2<br/>white key / rembg / GrabCut<br/>CIELAB K-Means<br/>speck merge<br/>thread snapping]
     S2 -->|stage2_clean.png| S3[Stage 3<br/>ZigZag CLI<br/>or pyembroidery fallback]
@@ -88,7 +88,7 @@ pip install -e ".[dev]"            # add ",ai" for Gemini/OpenAI/fal, ",rembg" f
 cp .env.example .env
 # optional: edit .env, add API keys, set PUBLIC_BASE_URL
 
-pytest -v                          # 17 tests, ~14 s, no network or API keys needed
+pytest -v                          # 18 tests, ~14 s, no network or real API keys needed
 python -m app.mcp_server           # HTTP server on http://127.0.0.1:8000
 ~~~
 
@@ -111,9 +111,9 @@ uv run python -m app.mcp_server
 
 With <code>LK888_API_KEY</code> set, provider <code>auto</code> prefers the lk888 gateway
 (<code>tt-image-2.6</code>, reference-image editing through <code>/v1/media</code>) and falls
-back to Gemini -> OpenAI -> fal -> mock. Without any AI key the server works fully: provider <code>auto</code> falls back to the
-deterministic <code>mock</code> generator, and <code>direct_posterize</code> never calls
-an AI service at all.
+to Gemini -> OpenAI -> fal. There is no offline or no-key fallback: without at least one
+configured provider key the server refuses to start. <code>direct_posterize</code> still
+never calls an image model, but it is only available after a provider key is configured.
 
 ### The 60-second demo
 
@@ -128,13 +128,14 @@ an AI service at all.
 
 ## Configuration
 
-Copy <code>.env.example</code> to <code>.env</code>. Every field has a safe default.
+Copy <code>.env.example</code> to <code>.env</code>. Non-provider fields have safe defaults;
+at least one image-provider key is required or the server will not start.
 
 ### Image provider keys (required for AI modes)
 
 The repository ships **no image-provider key**. Configure at least one provider in your
-local <code>.env</code>; otherwise <code>provider=auto</code> falls back to the offline
-<code>mock</code> generator, and <code>direct_posterize</code> still runs fully without AI.
+local <code>.env</code>; otherwise the server refuses to start. There is no offline
+fallback and no feature works without a key.
 
 | Provider | Required variable | Optional variables | Extra SDK | Where to get the key |
 |---|---|---|---|---|
@@ -142,7 +143,6 @@ local <code>.env</code>; otherwise <code>provider=auto</code> falls back to the 
 | <code>gemini</code> | <code>GEMINI_API_KEY</code> | <code>GEMINI_IMAGE_MODEL</code> | <code>pip install -e ".[ai]"</code> | <https://aistudio.google.com/apikey> |
 | <code>openai</code> | <code>OPENAI_API_KEY</code> | <code>OPENAI_IMAGE_MODEL</code> | <code>pip install -e ".[ai]"</code> | <https://platform.openai.com/api-keys> |
 | <code>fal</code> | <code>FAL_KEY</code> | <code>FAL_MODEL</code> | <code>pip install -e ".[ai]"</code> | <https://fal.ai/dashboard/keys> |
-| <code>mock</code> | none | <code>MOCK_PROVIDER_DELAY_S</code> | none | built in, free |
 
 ~~~bash
 cp .env.example .env
@@ -164,7 +164,7 @@ LK888_IMAGE_MODEL=tt-image-2.6
 ~~~
 
 Provider selection order for <code>auto</code> is
-<code>lk888 → gemini → openai → fal → mock</code>. Set
+<code>lk888 → gemini → openai → fal</code>. Set
 <code>DEFAULT_PROVIDER=lk888</code> to force one, or pass <code>provider</code> explicitly to
 <code>start_embroidery_project</code>. A named provider without its key raises
 <code>ProviderUnavailable</code> instead of silently switching models.
@@ -199,7 +199,6 @@ not image keys. Never put keys in chat, source files, issues or commits; use the
 | <code>LK888_API_KEY</code> / <code>LK888_IMAGE_MODEL</code> | empty / <code>tt-image-2.6</code> | lk888 image gateway (reference-image editing, no extra SDK) |
 | <code>LK888_BASE_URL</code> / <code>LK888_TIMEOUT_S</code> | <code>https://api.lk888.ai</code> / <code>240</code> | lk888 gateway endpoint and poll timeout |
 | <code>CORS_ORIGINS</code> | <code>*</code> | Comma-separated allowed origins |
-| <code>MOCK_PROVIDER_DELAY_S</code> | <code>0.0</code> | Artificial mock latency for demos |
 
 Generate a token for anything public:
 
@@ -647,7 +646,7 @@ curl -s -F "file=@corgi.jpg" http://127.0.0.1:8000/api/v1/uploads
 ~~~bash
 curl -s -X POST http://127.0.0.1:8000/api/v1/projects \
   -H "Content-Type: application/json" \
-  -d '{"image_source":"3f2a...9c","provider":"mock","max_colors":6,
+  -d '{"image_source":"3f2a...9c","provider":"lk888","max_colors":6,
        "stitch_style":"fill","outline_mode":"satin_border",
        "output_format":"pes","width_mm":90}'
 ~~~
@@ -738,7 +737,7 @@ time and all warnings; it prints cleanly on A4/Letter.
 pytest -v
 ~~~
 
-The suite (17 tests) verifies:
+The suite (18 tests) verifies:
 
 - Stage 2 respects the colour budget, produces a transparent background, removes every
   connected region below <code>min_region_px</code>, snaps to real thread codes and is
@@ -827,7 +826,7 @@ pet-embroidery-mcp/
     db.py                     SQLite schema + CRUD
     models.py                 Pydantic configs, revision tree, linter schemas
     prompts/presets.py        5 pet embroidery prompts + compose_prompt()
-    providers/                base + lk888 + gemini + openai + fal + mock + registry
+    providers/                base + lk888 + gemini + openai + fal + registry
     pipeline/
       stage1_stylize.py       AI stylization and refinement
       stage2_quantize.py      BG key, bilateral filter, CIELAB K-Means, speck merge, snapping

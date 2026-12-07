@@ -82,7 +82,6 @@ class Settings(BaseSettings):
     lk888_base_url: str = "https://api.lk888.ai"
     lk888_image_model: str = "tt-image-2.6"
     lk888_timeout_s: int = 240
-    mock_provider_delay_s: float = 0.0
 
     # -- derived helpers ---------------------------------------------------
     @property

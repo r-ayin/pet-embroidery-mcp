@@ -95,11 +95,3 @@ class ImageProvider(ABC):
         except Exception as exc:  # noqa: BLE001 - provider payloads are untrusted
             raise ProviderError(f"provider returned an unreadable image: {exc}") from exc
 
-
-class MockProviderDelayMixin:
-    def _maybe_delay(self) -> None:
-        delay = float(getattr(self.settings, "mock_provider_delay_s", 0.0) or 0.0)
-        if delay > 0:
-            import time
-
-            time.sleep(min(delay, 5.0))

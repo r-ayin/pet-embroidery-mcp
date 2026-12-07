@@ -431,7 +431,7 @@ let API_TOKEN = params.get('api_token') || storageGet('embroidery_api_token');
 const STAGE_LABELS = { stage1: 'AI 风格化', stage2: '颜色量化', stage3: '刺绣数字化' };
 const STAGE_ORDER = ['stage1', 'stage2', 'stage3'];
 const STATUS_LABELS = { completed: '就绪', queued: '排队中', running: '处理中', failed: '失败', cancelled: '已取消' };
-const PROVIDER_LABELS = { auto: '自动（优先在线）', lk888: 'lk888（在线）', gemini: 'Gemini', openai: 'OpenAI', fal: 'fal.ai', mock: 'Mock（离线）' };
+const PROVIDER_LABELS = { auto: '自动（优先在线）', lk888: 'lk888（在线）', gemini: 'Gemini', openai: 'OpenAI', fal: 'fal.ai' };
 const FABRIC_LABELS = { cotton: '棉布', knit: '针织', cap: '帽片', fleece: '抓绒', felt: '毛毡' };
 const WARNING_LABELS = {
   hoop_overflow: '超出绣框', too_dense: '针迹过密', too_sparse: '针迹过疏',
@@ -535,7 +535,6 @@ async function loadOptions(){
     const providers = (data.providers || []).filter(function(p){ return p.available; }).map(function(p){
       return { id: p.id, name: PROVIDER_LABELS[p.id] || p.id };
     });
-    if (!providers.some(function(p){ return p.id === 'mock'; })) providers.push({ id: 'mock', name: PROVIDER_LABELS.mock });
     providers.unshift({ id: 'auto', name: PROVIDER_LABELS.auto });
     fillSelect($('#provider'), providers, 'id', 'name');
     fillSelect($('#stitchStyle'), data.stitch_styles || [], 'id', 'name');
@@ -548,7 +547,7 @@ async function loadOptions(){
     });
     fillSelect($('#fabric'), fabricSource, 'id', 'name');
     const available = (data.providers || []).filter(function(p){ return p.available; }).map(function(p){ return p.id; });
-    $('#providerText').textContent = available.length ? ('可用提供商：' + available.map(function(id){ return PROVIDER_LABELS[id] || id; }).join('、')) : '仅 mock 离线可用';
+    $('#providerText').textContent = available.length ? ('可用提供商：' + available.map(function(id){ return PROVIDER_LABELS[id] || id; }).join('、')) : '未配置生图 Key，服务不会启动';
     applyPresetDefaults(presets[0] && presets[0].id);
     $('#sessionText').textContent = UPLOAD_TOKEN ? '签名上传会话' : (API_TOKEN ? '令牌会话' : '本地会话');
   } catch (err) {

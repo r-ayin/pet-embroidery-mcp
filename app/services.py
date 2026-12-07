@@ -42,7 +42,7 @@ from app.pipeline.stage3_digitize import (
     reformat_stitch_file,
 )
 from app.prompts.presets import GENERATION_MODES, PAINTERLY_DEFAULT_PROMPT, describe_presets
-from app.providers import provider_status
+from app.providers import provider_status, require_image_provider
 from app.workers.job_runner import JobRunner
 
 log = logging.getLogger(__name__)
@@ -67,6 +67,7 @@ class NotFoundError(ServiceError):
 class EmbroideryService:
     def __init__(self, settings: Settings):
         self.settings = settings
+        require_image_provider(settings)
         settings.ensure_directories()
         self.db = Database(settings.db_path)
         self.db.init_schema()

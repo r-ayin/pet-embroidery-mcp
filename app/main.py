@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import logging
 import mimetypes
+import sys
 from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
 from typing import Any
@@ -17,6 +18,8 @@ from starlette.responses import Response
 
 from app.config import Settings, configure_logging, get_settings
 from app.mcp_server import build_streamable_http_app, create_mcp_server
+from app.providers import require_image_provider
+from app.providers.base import ProviderUnavailable
 from app.models import (
     AssetResponse,
     ExportRequest,
@@ -326,6 +329,11 @@ def run() -> None:
 
     settings = get_settings()
     configure_logging(settings.log_level)
+    try:
+        require_image_provider(settings)
+    except ProviderUnavailable as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
     parser = argparse.ArgumentParser(description="Pet Photo to Embroidery HTTP server")
     parser.add_argument("--host", default=settings.host)
     parser.add_argument("--port", type=int, default=settings.port)

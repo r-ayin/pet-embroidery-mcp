@@ -14,7 +14,7 @@ from app.services import EmbroideryService
 def base_config(**overrides) -> ProjectConfig:
     values = dict(
         generation_mode="ai_flat_patch",
-        provider="mock",
+        provider="lk888",
         style_preset="flat_patch",
         max_colors=4,
         min_region_px=45,

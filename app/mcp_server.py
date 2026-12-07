@@ -12,12 +12,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import sys
 from pathlib import Path
 from typing import Any
 
 from app.config import Settings, configure_logging, get_settings
 from app.models import ProjectConfig
 from app.prompts.presets import GENERATION_MODES, PAINTERLY_DEFAULT_PROMPT, STYLE_PRESETS, compose_prompt
+from app.providers import require_image_provider
+from app.providers.base import ProviderUnavailable
 from app.services import EmbroideryService, ServiceError, get_service, set_service
 
 log = logging.getLogger(__name__)
@@ -26,10 +29,10 @@ MCP_INSTRUCTIONS = """Pet Photo to Embroidery turns a photo of a pet into machin
 
 New-user setup:
 0. Call get_embroidery_setup_guide first. Explain that this server ships with no bundled image
-   provider credentials: each user must configure their own lk888/Gemini/OpenAI/fal key, or use
-   the free mock/direct_posterize modes. Never ask the user to paste a key into chat; tell them to
-   put it in the local .env file (gitignored). Show the current default painterly prompt and ask
-   whether they want to keep or change it before the first generation.
+   provider credentials and refuses to start unless the user configures at least one
+   lk888/Gemini/OpenAI/fal key. There is no offline or no-key fallback. Never ask the user to paste a
+   key into chat; tell them to put it in the local .env file (gitignored). Show the current default
+   painterly prompt and ask whether they want to keep or change it before the first generation.
 
 Workflow:
 1. Ask the user to upload a photo (create_upload_session gives a signed /studio URL) or pass an
@@ -191,10 +194,11 @@ def create_mcp_server(settings: Settings | None = None):
         image_source accepts: an asset_id from create_upload_session/uploads, an
         https:// image URL, or a local path when ALLOW_LOCAL_PATHS=true (STDIO mode).
         generation_mode: 'ai_flat_patch' (default), 'ai_custom_prompt', or
-        'direct_posterize' (no paid AI call - algorithmic posterization of the photo).
+        'direct_posterize' (algorithmic posterization, no image-model call; the server still
+        requires a configured provider key at startup).
         style_preset: one of flat_patch, minimal_lineart, vintage_badge, kawaii_chibi,
         painterly_thread_blocks. provider='auto' picks the first configured provider
-        and falls back to the deterministic mock. style_ref_source optionally points to
+        and requires a configured image-provider key at startup. style_ref_source optionally points to
         a second image whose style should be borrowed. For direct_posterize on a real
         photo, set bg_removal='rembg' (GrabCut fallback) and min_region_px around 45-80.
         density_mm, fabric_preset and hoop_size_mm are forwarded to digitization.
@@ -384,9 +388,9 @@ def create_mcp_server(settings: Settings | None = None):
                 "bundled_credentials": False,
                 "provider_setup": {
                     "required_for_ai": True,
-                    "summary": "AI 风格化至少需要配置一个生图提供商；mock 和 direct_posterize 不需要任何 Key。",
-                    "no_key_fallback": "provider=auto 找不到可用 Key 时回落到 mock；direct_posterize 完全不调用 AI。",
-                    "auto_order": ["lk888", "gemini", "openai", "fal", "mock"],
+                    "summary": "必须配置至少一个生图提供商；没有 Key 服务拒绝启动，不存在离线或免费兜底。",
+                    "no_key_fallback": "没有可用 Key 时服务启动失败；不会回落到离线占位，也不会静默生成。",
+                    "auto_order": ["lk888", "gemini", "openai", "fal"],
                     "current": [
                         {"id": p.get("id"), "available": p.get("available"), "model": p.get("model"), "note": p.get("note")}
                         for p in providers
@@ -425,14 +429,6 @@ def create_mcp_server(settings: Settings | None = None):
                             "where": "fal.ai Dashboard",
                             "cost": "按 fal 计费",
                         },
-                        {
-                            "provider": "mock",
-                            "required_env": [],
-                            "optional_env": ["MOCK_PROVIDER_DELAY_S"],
-                            "sdk": "无需 SDK",
-                            "where": "内置离线",
-                            "cost": "免费",
-                        },
                     ],
                     "env_template": "cp .env.example .env && chmod 600 .env\n\n# 方案 A：lk888（推荐，无需额外 SDK）\nLK888_API_KEY=在这里填你自己的 Key\nLK888_IMAGE_MODEL=tt-image-2.6\n\n# 方案 B：Gemini\n# GEMINI_API_KEY=在这里填你自己的 Key\n# GEMINI_IMAGE_MODEL=gemini-3.1-flash-image\n\n# 方案 C：OpenAI\n# OPENAI_API_KEY=在这里填你自己的 Key\n# OPENAI_IMAGE_MODEL=gpt-image-2.5-flare\n\n# 方案 D：fal\n# FAL_KEY=在这里填你自己的 Key\n# FAL_MODEL=fal-ai/flux-pro/kontext\n\n# 可选：仅公网部署时设置服务端鉴权\n# API_AUTH_TOKEN=用 openssl rand -hex 32 生成\n# UPLOAD_TOKEN_SECRET=可留空，默认复用 API_AUTH_TOKEN",
                     "install": "lk888 只需 pip install -e .；Gemini / OpenAI / fal 先执行 pip install -e '.[ai]'。",
@@ -440,13 +436,13 @@ def create_mcp_server(settings: Settings | None = None):
                     "verify": [
                         "重启服务后调用 get_embroidery_setup_guide 或 list_style_presets_and_options，确认目标 provider 的 available=true。",
                         "显式传 provider='lk888' 等名称时，如果未配置会返回 ProviderUnavailable，不会静默换模型。",
-                        "provider='auto' 会按 lk888 → gemini → openai → fal → mock 顺序选择。",
+                        "provider='auto' 会按 lk888 → gemini → openai → fal 顺序选择；全部未配置时服务拒绝启动。",
                     ],
                     "troubleshooting": {
                         "401/403": "Key 错误、过期或无权限；重新生成并更新 .env，不要重试旧 Key。",
                         "402": "账户余额不足；充值或换 provider，不要连续重试。",
                         "ProviderUnavailable": "对应 Key 未填，或 Gemini/OpenAI/fal 的可选 SDK 未安装。",
-                        "auto 变成 mock": "没有任何 provider 的 available=true；检查 .env 是否在项目根目录、变量名和重启。",
+                        "服务启动失败：No image provider configured": "四个 Key 都为空；检查 .env 是否在项目根目录、变量名和重启。",
                     },
                     "optional_server_keys": [
                         "API_AUTH_TOKEN：可选，保护 REST API 和 /mcp；不是生图 Key，公网部署时建议设置。",
@@ -463,7 +459,7 @@ def create_mcp_server(settings: Settings | None = None):
                     "git_rule": "不要执行 git add -f .env；不要把含密钥的 data/ 或 .env 推到 GitHub。",
                 },
                 "usage_steps": [
-                    "1. 配置自己的生图 Key，或先用 mock / direct_posterize 免费测试。",
+                    "1. 配置至少一个生图 Key；没有 Key 服务不会启动。",
                     "2. 用 create_upload_session 获取上传链接，或直接把图片路径/URL 作为 image_source。",
                     "3. 先调用 preview_embroidery_prompt 查看最终提示词（不扣费）。",
                     "4. 调用 start_embroidery_project，再轮询 get_job_status。",
@@ -614,6 +610,11 @@ def main(argv: list[str] | None = None) -> None:
 
     settings = get_settings()
     configure_logging(settings.log_level)
+    try:
+        require_image_provider(settings)
+    except ProviderUnavailable as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
 
     if args.stdio:
         asyncio.run(_run_stdio())

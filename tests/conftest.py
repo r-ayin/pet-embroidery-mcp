@@ -48,18 +48,39 @@ def encode_png(image: Image.Image) -> bytes:
 @pytest.fixture()
 def settings(tmp_path: Path) -> Settings:
     settings = Settings(
+        _env_file=None,
         data_dir=tmp_path / "data",
+        lk888_api_key="test-key",
         allow_local_paths=True,
         allow_fallback_digitizer=True,
         working_size=384,
         zigzag_bin="definitely-not-installed-zigzag",
         public_base_url="http://testserver",
-        mock_provider_delay_s=0.0,
         job_workers=2,
         api_auth_token="",
     )
     settings.ensure_directories()
     return settings
+
+
+@pytest.fixture(autouse=True)
+def fake_image_provider(monkeypatch):
+    """Keep tests offline: replace the real lk888 call with a deterministic image."""
+
+    from app.providers.base import StylizeResult
+    from app.providers.lk888_provider import Lk888Provider
+
+    def generate(self, request):
+        return StylizeResult(
+            image_bytes=encode_png(make_pet_photo(320)),
+            provider="lk888",
+            model=self.model,
+            mime="image/png",
+            meta={"width": 320, "height": 320},
+            prompt=request.prompt,
+        )
+
+    monkeypatch.setattr(Lk888Provider, "generate", generate)
 
 
 @pytest.fixture()
