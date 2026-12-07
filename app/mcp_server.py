@@ -1,0 +1,576 @@
+"""MCP server: 9 tools + the Apps SDK studio widget resource.
+
+Supports both MCP SDK generations:
+  * mcp >= 2.0  -> mcp.server.mcpserver.MCPServer (FastMCP renamed)
+  * mcp 1.x     -> mcp.server.fastmcp.FastMCP
+The HTTP transport is mounted by app.main at /mcp; STDIO is available through
+'python -m app.mcp_server --stdio'.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+from pathlib import Path
+from typing import Any
+
+from app.config import Settings, configure_logging, get_settings
+from app.models import ProjectConfig
+from app.prompts.presets import GENERATION_MODES, PAINTERLY_DEFAULT_PROMPT, STYLE_PRESETS, compose_prompt
+from app.services import EmbroideryService, ServiceError, get_service, set_service
+
+log = logging.getLogger(__name__)
+
+MCP_INSTRUCTIONS = """Pet Photo to Embroidery turns a photo of a pet into machine-ready embroidery files.
+
+New-user setup:
+0. Call get_embroidery_setup_guide first. Explain that this server ships with no bundled image
+   provider credentials: each user must configure their own lk888/Gemini/OpenAI/fal key, or use
+   the free mock/direct_posterize modes. Never ask the user to paste a key into chat; tell them to
+   put it in the local .env file (gitignored). Show the current default painterly prompt and ask
+   whether they want to keep or change it before the first generation.
+
+Workflow:
+1. Ask the user to upload a photo (create_upload_session gives a signed /studio URL) or pass an
+   https URL / asset_id as image_source.
+2. Call start_embroidery_project with a style_preset, generation_mode, colour count and stitch settings.
+3. Poll get_job_status until status='completed'; show the preview URLs and summarise the linter report.
+4. For iteration call revise_embroidery_project with partial overrides. The response includes
+   stages_to_run and stages_reused so you can tell the user whether paid AI generation was skipped.
+   Use edit_mode='refine_previous' + prompt_delta for local edits ("make the collar blue"), and
+   edit_mode='from_raw' when switching style presets.
+5. Use list_project_revisions to compare revisions and roll back by branching from an earlier
+   base_revision_id. Use export_embroidery_bundle to get a ZIP with multiple machine formats.
+6. Use preview_embroidery_prompt to inspect the exact Stage-1 prompt (including custom_prompt
+   and prompt_delta) before spending an AI call. It never calls the image model.
+
+Never claim a preview exists before the job is completed. If a job fails, report the exact error
+and suggest a concrete fix (for example reduce max_colors, change bg_removal, or install ZigZag).
+"""
+
+# ---------------------------------------------------------------------------
+# SDK compatibility
+# ---------------------------------------------------------------------------
+def _server_class() -> tuple[type, int]:
+    try:
+        from mcp.server.mcpserver import MCPServer  # mcp >= 2
+
+        return MCPServer, 2
+    except ImportError:
+        pass
+    try:
+        from mcp.server.fastmcp import FastMCP  # mcp 1.x
+
+        return FastMCP, 1
+    except ImportError as exc:  # pragma: no cover - dependency is declared
+        try:
+            from fastmcp import FastMCP  # standalone fallback
+
+            return FastMCP, 1
+        except ImportError:
+            raise RuntimeError(
+                "No usable MCP server class found. Install the official SDK: pip install 'mcp>=1.9'"
+            ) from exc
+
+
+def _widget_path(settings: Settings) -> Path:
+    return settings.resolved_static_dir / "widget" / "embroidery-studio.html"
+
+
+def _read_widget(settings: Settings) -> str:
+    path = _widget_path(settings)
+    if path.exists():
+        return path.read_text(encoding="utf-8")
+    return (
+        "<!doctype html><html><body style='font-family:system-ui;padding:2rem'>"
+        "<h1>Embroidery Studio widget missing</h1>"
+        "<p>Expected static/widget/embroidery-studio.html in the project directory.</p>"
+        "</body></html>"
+    )
+
+
+def _err(exc: Exception) -> dict[str, Any]:
+    code = getattr(exc, "code", type(exc).__name__)
+    status = getattr(exc, "status_code", 400)
+    log.warning("MCP tool error: %s", exc)
+    return {"ok": False, "error": str(exc), "code": code, "status_code": status}
+
+
+# ---------------------------------------------------------------------------
+# Server factory
+# ---------------------------------------------------------------------------
+def create_mcp_server(settings: Settings | None = None):
+    """Build a fresh MCP server with all tools and the UI resource registered."""
+
+    settings = settings or get_settings()
+    ServerClass, generation = _server_class()
+    if generation == 2:
+        try:
+            server = ServerClass("pet-embroidery-mcp", version="1.0.0", instructions=MCP_INSTRUCTIONS)
+        except TypeError:
+            server = ServerClass("pet-embroidery-mcp", instructions=MCP_INSTRUCTIONS)
+    else:
+        # FastMCP 1.x has no 'version' constructor argument, so set it afterwards.
+        try:
+            server = ServerClass(
+                "pet-embroidery-mcp",
+                instructions=MCP_INSTRUCTIONS,
+                stateless_http=True,
+                json_response=True,
+                streamable_http_path="/",
+            )
+        except TypeError:
+            server = ServerClass("pet-embroidery-mcp", instructions=MCP_INSTRUCTIONS)
+        try:
+            server.version = "1.0.0"
+        except Exception:  # noqa: BLE001 - read-only settings object on some builds
+            pass
+    try:
+        server._pet_embroidery_generation = generation
+    except Exception:  # noqa: BLE001 - some server objects use slots
+        pass
+
+    # ------------------------------------------------------------- tool 1
+    @server.tool()
+    def list_style_presets_and_options() -> dict[str, Any]:
+        """List every option accepted by this server before starting a project.
+
+        Returns curated pet embroidery style presets (with their recommended colour
+        count / stitch style), generation modes, configured image providers, stitch
+        styles, outline modes, thread brands, fabric presets, supported file formats
+        and numeric limits. Call this first when the user asks what is possible.
+        """
+
+        try:
+            return {"ok": True, **get_service().describe_options()}
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    # ------------------------------------------------------------- tool 2
+    @server.tool()
+    def create_upload_session(note: str = "") -> dict[str, Any]:
+        """Create a short-lived signed upload link for a local pet photo.
+
+        Use this when the user has a photo on their phone/computer and cannot paste
+        base64. Return the studio_url to the user: it opens the Embroidery Studio
+        widget where they can drag-and-drop the image. The resulting asset_id can be
+        passed to start_embroidery_project as image_source. The link expires (default
+        1 hour) and only allows uploads, not other API calls.
+        """
+
+        try:
+            return {"ok": True, **get_service().create_upload_session(note=note)}
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    # ------------------------------------------------------------- tool 3
+    @server.tool()
+    async def start_embroidery_project(
+        image_source: str,
+        generation_mode: str = "ai_flat_patch",
+        style_preset: str = "flat_patch",
+        custom_prompt: str = "",
+        provider: str = "auto",
+        max_colors: int = 6,
+        stitch_style: str = "fill",
+        outline_mode: str = "satin_border",
+        output_format: str = "pes",
+        width_mm: float = 90.0,
+        auto_fit: bool = True,
+        thread_brand: str = "brother",
+        style_ref_source: str = "",
+        bg_removal: str = "auto_white",
+        min_region_px: int = 45,
+        density_mm: float = 0.4,
+        fabric_preset: str = "cotton",
+        hoop_size_mm: str = "100x100",
+    ) -> dict[str, Any]:
+        """Start a new pet-to-embroidery project and queue asynchronous processing.
+
+        image_source accepts: an asset_id from create_upload_session/uploads, an
+        https:// image URL, or a local path when ALLOW_LOCAL_PATHS=true (STDIO mode).
+        generation_mode: 'ai_flat_patch' (default), 'ai_custom_prompt', or
+        'direct_posterize' (no paid AI call - algorithmic posterization of the photo).
+        style_preset: one of flat_patch, minimal_lineart, vintage_badge, kawaii_chibi,
+        painterly_thread_blocks. provider='auto' picks the first configured provider
+        and falls back to the deterministic mock. style_ref_source optionally points to
+        a second image whose style should be borrowed. For direct_posterize on a real
+        photo, set bg_removal='rembg' (GrabCut fallback) and min_region_px around 45-80.
+        density_mm, fabric_preset and hoop_size_mm are forwarded to digitization.
+
+        Returns project_id, revision_id and job_id immediately. Poll get_job_status.
+        """
+
+        try:
+            config = ProjectConfig(
+                generation_mode=generation_mode,  # type: ignore[arg-type]
+                style_preset=style_preset,
+                custom_prompt=custom_prompt,
+                provider=provider,  # type: ignore[arg-type]
+                max_colors=max_colors,
+                stitch_style=stitch_style,  # type: ignore[arg-type]
+                outline_mode=outline_mode,  # type: ignore[arg-type]
+                output_format=output_format,  # type: ignore[arg-type]
+                width_mm=width_mm,
+                auto_fit=auto_fit,
+                thread_brand=thread_brand,  # type: ignore[arg-type]
+                bg_removal=bg_removal,  # type: ignore[arg-type]
+                min_region_px=min_region_px,
+                density_mm=density_mm,
+                fabric_preset=fabric_preset,  # type: ignore[arg-type]
+                hoop_size_mm=hoop_size_mm,
+            )
+            result = await get_service().start_project(
+                image_source=image_source,
+                config=config,
+                style_ref_source=style_ref_source,
+            )
+            return {"ok": True, **result}
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    # ------------------------------------------------------------- tool 4
+    @server.tool()
+    async def revise_embroidery_project(
+        project_id: str,
+        base_revision_id: str = "latest",
+        generation_mode: str | None = None,
+        style_preset: str | None = None,
+        prompt_delta: str | None = None,
+        edit_mode: str = "from_raw",
+        provider: str | None = None,
+        max_colors: int | None = None,
+        min_region_px: int | None = None,
+        bg_removal: str | None = None,
+        thread_brand: str | None = None,
+        stitch_style: str | None = None,
+        outline_mode: str | None = None,
+        pull_comp_mm: float | None = None,
+        underlay: str | None = None,
+        density_mm: float | None = None,
+        width_mm: float | None = None,
+        auto_fit: bool | None = None,
+        fabric_preset: str | None = None,
+        output_format: str | None = None,
+        hoop_size_mm: str | None = None,
+        force_stage_from: str = "auto",
+    ) -> dict[str, Any]:
+        """Create a new revision with partial overrides, reusing cached pipeline stages.
+
+        Compares the base revision config with the overrides and runs only what changed:
+        - style/prompt/provider changes -> Stage 1+2+3 (new AI call)
+        - max_colors / min_region_px / bg_removal / thread_brand / denoise_strength
+          changes -> Stage 2+3 only (previous stage1_art.png is reused, no AI cost)
+        - stitch_style / outline_mode / pull_comp_mm / underlay / density_mm / width_mm /
+          fabric_preset / output_format / hoop_size_mm -> Stage 3 only
+        - generation_mode='direct_posterize' skips Stage 1 entirely
+        Use edit_mode='refine_previous' with prompt_delta for local edits such as
+        'make the collar blue' or 'give the ears a sharper tip'. Use base_revision_id to
+        branch from an older revision (rollback/compare). force_stage_from can override
+        ('auto', 'stage1', 'stage2', 'stage3'). Returns stages_to_run and stages_reused.
+        """
+
+        overrides: dict[str, Any] = {}
+        raw = {
+            "generation_mode": generation_mode,
+            "style_preset": style_preset,
+            "prompt_delta": prompt_delta,
+            "edit_mode": edit_mode if (prompt_delta or edit_mode != "from_raw") else None,
+            "provider": provider,
+            "max_colors": max_colors,
+            "min_region_px": min_region_px,
+            "bg_removal": bg_removal,
+            "thread_brand": thread_brand,
+            "stitch_style": stitch_style,
+            "outline_mode": outline_mode,
+            "pull_comp_mm": pull_comp_mm,
+            "underlay": underlay,
+            "density_mm": density_mm,
+            "width_mm": width_mm,
+            "auto_fit": auto_fit,
+            "fabric_preset": fabric_preset,
+            "output_format": output_format,
+            "hoop_size_mm": hoop_size_mm,
+            "force_stage_from": force_stage_from,
+        }
+        overrides = {key: value for key, value in raw.items() if value is not None and key not in ("force_stage_from",)}
+        try:
+            result = await get_service().revise_project(
+                project_id=project_id,
+                base_revision_id=base_revision_id,
+                overrides=overrides,
+                force_stage_from=force_stage_from,
+            )
+            return {"ok": True, **result}
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    # ------------------------------------------------------------- tool 5
+    @server.tool()
+    def get_job_status(job_id: str) -> dict[str, Any]:
+        """Return live job progress and, when completed, every deliverable.
+
+        status is queued|running|completed|failed; stage is stage1|stage2|stage3|
+        done|failed and progress is 0-100. On completion the response includes
+        stage1_art_url, stage2_clean_url, stitch_preview_url, embroidery_file_url,
+        worksheet_url, thread_palette, linter_report, stitch_stats, stages_executed
+        and stages_reused. On failure the exact error is returned - report it verbatim
+        and suggest a concrete fix.
+        """
+
+        try:
+            return {"ok": True, **get_service().get_job_status(job_id)}
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    # ------------------------------------------------------------- tool 6
+    @server.tool()
+    def list_project_revisions(project_id: str) -> dict[str, Any]:
+        """Return the full revision tree with previews and changed-parameter summaries.
+
+        Each revision includes parent_revision_id, changed_summary, stages_executed,
+        stitch_count, colour changes, linter warning count and preview URLs. Use this
+        to compare revisions and to choose a base_revision_id for rollback or branching.
+        """
+
+        try:
+            return {"ok": True, **get_service().list_revisions(project_id)}
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    # ------------------------------------------------------------- tool 7
+    @server.tool()
+    def export_embroidery_bundle(
+        project_id: str,
+        revision_id: str = "latest",
+        formats: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Generate any missing stitch formats and return a downloadable ZIP.
+
+        Reuses the revision's existing quantized artwork and stitch geometry; missing
+        formats are converted with pyembroidery. The ZIP contains design.<fmt> files,
+        stitch_preview.png, stage2_clean.png, worksheet.html, worksheet.json and
+        metadata.json. formats defaults to ['pes', 'dst']; supported: pes, dst, jef,
+        vp3, exp.
+        """
+
+        try:
+            result = get_service().export_bundle(
+                project_id=project_id,
+                revision_id=revision_id,
+                formats=formats or ["pes", "dst"],
+            )
+            return {"ok": True, **result}
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    # ------------------------------------------------------------- tool 8
+    @server.tool()
+    def get_embroidery_setup_guide() -> dict[str, Any]:
+        """Return new-user onboarding, provider setup, secret policy and the default prompt.
+
+        Call this before the first generation. The response intentionally contains no API keys.
+        It tells the assistant how to guide a new user, how to configure an image provider, how
+        to keep credentials out of GitHub, and shows the full current default prompt for the
+        painterly thread-block style so the user can decide whether to change it.
+        """
+
+        try:
+            options = get_service().describe_options()
+            providers = options.get("providers", [])
+            return {
+                "ok": True,
+                "bundled_credentials": False,
+                "provider_setup": {
+                    "required_for_ai": True,
+                    "no_key_fallback": "provider=auto 会回落到 mock；direct_posterize 完全不调用 AI。",
+                    "current": [
+                        {"id": p.get("id"), "available": p.get("available"), "model": p.get("model"), "note": p.get("note")}
+                        for p in providers
+                    ],
+                    "configure": [
+                        "lk888（推荐）：在项目根目录的 .env 写入 LK888_API_KEY=...，可选 LK888_IMAGE_MODEL=tt-image-2.6，然后重启服务。",
+                        "Gemini：安装 pip install -e '.[ai]'，写入 GEMINI_API_KEY=...。",
+                        "OpenAI：安装可选 AI 依赖，写入 OPENAI_API_KEY=...。",
+                        "fal：安装可选 AI 依赖，写入 FAL_KEY=...。",
+                    ],
+                    "instructions": "不要把密钥发到对话里；由用户本人在本机 .env 中填写。",
+                },
+                "secret_policy": {
+                    "env_file": ".env（已被 .gitignore 忽略，权限建议 600）",
+                    "example_file": ".env.example 只保留空值/占位符",
+                    "never_commit": ["LK888_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "FAL_KEY", "API_AUTH_TOKEN"],
+                    "pre_push_check": "python scripts/check_no_secrets.py",
+                    "git_rule": "不要执行 git add -f .env；不要把含密钥的 data/ 或 .env 推到 GitHub。",
+                },
+                "usage_steps": [
+                    "1. 配置自己的生图 Key，或先用 mock / direct_posterize 免费测试。",
+                    "2. 用 create_upload_session 获取上传链接，或直接把图片路径/URL 作为 image_source。",
+                    "3. 先调用 preview_embroidery_prompt 查看最终提示词（不扣费）。",
+                    "4. 调用 start_embroidery_project，再轮询 get_job_status。",
+                    "5. 用 revise_embroidery_project 做局部修改，用 export_embroidery_bundle 导出 ZIP。",
+                ],
+                "default_prompt": {
+                    "applies_to": "painterly_thread_blocks，且 custom_prompt 留空、不是 refine_previous 时",
+                    "characters": len(PAINTERLY_DEFAULT_PROMPT),
+                    "text": PAINTERLY_DEFAULT_PROMPT,
+                    "change_how": [
+                        "全局修改：编辑 app/prompts/presets.py 中的 PAINTERLY_DEFAULT_PROMPT，然后重启服务。",
+                        "单项目覆盖：调用 start_embroidery_project / revise_embroidery_project 时传入 custom_prompt，默认提示词不会混入。",
+                        "关闭默认：把 PAINTERLY_DEFAULT_PROMPT 置为空字符串，或每次显式传 custom_prompt。",
+                    ],
+                    "ask_user": "这是当前默认提示词。要保留它，还是现在就修改？如果修改，告诉我新的身份/动作/风格要求，或直接给我一段完整提示词。",
+                },
+            }
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    # ------------------------------------------------------------- tool 9
+    @server.tool()
+    def preview_embroidery_prompt(
+        style_preset: str = "flat_patch",
+        generation_mode: str = "ai_flat_patch",
+        custom_prompt: str = "",
+        prompt_delta: str = "",
+        edit_mode: str = "from_raw",
+    ) -> dict[str, Any]:
+        """Preview the exact Stage-1 prompt without calling an image provider.
+
+        Use this to debug prompt wording before spending an AI call. Pass the same
+        style_preset, generation_mode, custom_prompt, prompt_delta and edit_mode you
+        would pass to start_embroidery_project or revise_embroidery_project. The
+        response contains the fully composed prompt, its character count and the
+        preset display name. painterly_thread_blocks automatically includes its
+        default identity-lock / action-prediction prompt when custom_prompt is empty.
+        direct_posterize returns an empty prompt and a note explaining that no image
+        model is called.
+        """
+
+        try:
+            if style_preset not in STYLE_PRESETS:
+                raise ServiceError(
+                    f"unknown style_preset {style_preset!r}; choose from {sorted(STYLE_PRESETS)}",
+                    code="unknown_style_preset",
+                    status_code=422,
+                )
+            if generation_mode not in GENERATION_MODES:
+                raise ServiceError(
+                    f"unknown generation_mode {generation_mode!r}; choose from {sorted(GENERATION_MODES)}",
+                    code="unknown_generation_mode",
+                    status_code=422,
+                )
+            if edit_mode not in ("from_raw", "refine_previous"):
+                raise ServiceError(
+                    f"unknown edit_mode {edit_mode!r}; choose from from_raw, refine_previous",
+                    code="unknown_edit_mode",
+                    status_code=422,
+                )
+            preset = STYLE_PRESETS[style_preset]
+            if generation_mode == "direct_posterize":
+                return {
+                    "ok": True,
+                    "style_preset": style_preset,
+                    "style_name": preset.name_zh or preset.name,
+                    "generation_mode": generation_mode,
+                    "edit_mode": edit_mode,
+                    "prompt": "",
+                    "characters": 0,
+                    "note": "direct_posterize 不调用图像模型；提示词不会发送给 AI。",
+                }
+            prompt = compose_prompt(
+                preset=style_preset,
+                custom_prompt=custom_prompt,
+                prompt_delta=prompt_delta,
+                edit_mode=edit_mode,
+            )
+            return {
+                "ok": True,
+                "style_preset": style_preset,
+                "style_name": preset.name_zh or preset.name,
+                "generation_mode": generation_mode,
+                "edit_mode": edit_mode,
+                "prompt": prompt,
+                "characters": len(prompt),
+                "note": "这是将发送给 Stage 1 图像提供商的完整提示词；没有调用模型。",
+            }
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    # ----------------------------------------------------------- UI resource
+    @server.resource(
+        "ui://widget/embroidery-studio.html",
+        name="刺绣工作室",
+        description="拖拽上传宠物照片、查看预览、切换修订并下载绣花文件的交互式界面。",
+        mime_type="text/html",
+    )
+    def embroidery_studio_widget() -> str:
+        return _read_widget(settings)
+
+    log.info("MCP server built with 9 tools (SDK generation %s)", generation)
+    return server
+
+
+# ---------------------------------------------------------------------------
+# HTTP transport builder (mounted by FastAPI)
+# ---------------------------------------------------------------------------
+def build_streamable_http_app(server) -> Any:
+    """Return a Starlette app speaking Streamable HTTP at '/'.
+
+    The host is 0.0.0.0 so the SDK's localhost-only DNS-rebinding guard does not
+    reject tunneled requests; deployments must therefore set API_AUTH_TOKEN.
+    """
+
+    generation = getattr(server, "_pet_embroidery_generation", 2)
+    if generation == 2:
+        return server.streamable_http_app(
+            streamable_http_path="/",
+            json_response=True,
+            stateless_http=True,
+            host="0.0.0.0",
+        )
+    return server.streamable_http_app()
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+async def _run_stdio() -> None:
+    settings = get_settings()
+    service = EmbroideryService(settings)
+    set_service(service)
+    await service.start()
+    server = create_mcp_server(settings)
+    try:
+        await server.run_stdio_async()
+    finally:
+        await service.stop()
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Pet Photo to Embroidery MCP server")
+    parser.add_argument("--stdio", action="store_true", help="run the MCP server over STDIO")
+    parser.add_argument("--host", default=None, help="HTTP host (non-STDIO mode)")
+    parser.add_argument("--port", type=int, default=None, help="HTTP port (non-STDIO mode)")
+    args = parser.parse_args(argv)
+
+    settings = get_settings()
+    configure_logging(settings.log_level)
+
+    if args.stdio:
+        asyncio.run(_run_stdio())
+        return
+
+    import uvicorn
+
+    uvicorn.run(
+        "app.main:create_app",
+        factory=True,
+        host=args.host or settings.host,
+        port=args.port or settings.port,
+        log_level=settings.log_level.lower(),
+    )
+
+
+if __name__ == "__main__":
+    main()

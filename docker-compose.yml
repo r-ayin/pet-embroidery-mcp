@@ -1,0 +1,33 @@
+name: pet-embroidery
+
+services:
+  embroidery:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pet-embroidery-mcp:local
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATA_DIR: /data
+      HOST: 0.0.0.0
+      PORT: 8000
+      # Never accept host filesystem paths from a container exposed to the internet.
+      ALLOW_LOCAL_PATHS: "false"
+      # Override with the public HTTPS tunnel URL for ChatGPT:
+      # PUBLIC_BASE_URL: https://your-tunnel.trycloudflare.com
+    volumes:
+      - embroidery-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  embroidery-data:

@@ -1,0 +1,1 @@
+"""Embroidery pipeline stages."""
