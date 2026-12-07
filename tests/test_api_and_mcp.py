@@ -220,6 +220,10 @@ async def test_mcp_registers_nine_tools_and_ui_resource(settings: Settings, serv
     assert guide_payload["bundled_credentials"] is False
     assert "IDENTITY LOCK" in guide_payload["default_prompt"]["text"]
     assert ".env" in guide_payload["secret_policy"]["env_file"]
+    matrix = guide_payload["provider_setup"]["key_matrix"]
+    assert {row["provider"] for row in matrix} == {"lk888", "gemini", "openai", "fal", "mock"}
+    assert matrix[0]["required_env"] == ["LK888_API_KEY"]
+    assert "LK888_API_KEY" in guide_payload["provider_setup"]["env_template"]
 
 
 def test_mcp_streamable_http_handshake(tmp_path: Path):

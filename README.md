@@ -130,6 +130,53 @@ an AI service at all.
 
 Copy <code>.env.example</code> to <code>.env</code>. Every field has a safe default.
 
+### Image provider keys (required for AI modes)
+
+The repository ships **no image-provider key**. Configure at least one provider in your
+local <code>.env</code>; otherwise <code>provider=auto</code> falls back to the offline
+<code>mock</code> generator, and <code>direct_posterize</code> still runs fully without AI.
+
+| Provider | Required variable | Optional variables | Extra SDK | Where to get the key |
+|---|---|---|---|---|
+| <code>lk888</code> (recommended) | <code>LK888_API_KEY</code> | <code>LK888_IMAGE_MODEL</code> (default <code>tt-image-2.6</code>), <code>LK888_BASE_URL</code>, <code>LK888_TIMEOUT_S</code> | none | lk888 account console |
+| <code>gemini</code> | <code>GEMINI_API_KEY</code> | <code>GEMINI_IMAGE_MODEL</code> | <code>pip install -e ".[ai]"</code> | <https://aistudio.google.com/apikey> |
+| <code>openai</code> | <code>OPENAI_API_KEY</code> | <code>OPENAI_IMAGE_MODEL</code> | <code>pip install -e ".[ai]"</code> | <https://platform.openai.com/api-keys> |
+| <code>fal</code> | <code>FAL_KEY</code> | <code>FAL_MODEL</code> | <code>pip install -e ".[ai]"</code> | <https://fal.ai/dashboard/keys> |
+| <code>mock</code> | none | <code>MOCK_PROVIDER_DELAY_S</code> | none | built in, free |
+
+~~~bash
+cp .env.example .env
+chmod 600 .env
+
+# lk888 (recommended; no extra SDK)
+LK888_API_KEY=your-own-key
+LK888_IMAGE_MODEL=tt-image-2.6
+
+# or Gemini
+# GEMINI_API_KEY=your-own-key
+# GEMINI_IMAGE_MODEL=gemini-3.1-flash-image
+
+# or OpenAI
+# OPENAI_API_KEY=your-own-key
+
+# or fal
+# FAL_KEY=your-own-key
+~~~
+
+Provider selection order for <code>auto</code> is
+<code>lk888 → gemini → openai → fal → mock</code>. Set
+<code>DEFAULT_PROVIDER=lk888</code> to force one, or pass <code>provider</code> explicitly to
+<code>start_embroidery_project</code>. A named provider without its key raises
+<code>ProviderUnavailable</code> instead of silently switching models.
+
+After editing <code>.env</code>, restart the server, then call
+<code>get_embroidery_setup_guide</code> or <code>list_style_presets_and_options</code> and check
+that the target provider has <code>available=true</code>.
+
+<code>API_AUTH_TOKEN</code> and <code>UPLOAD_TOKEN_SECRET</code> are optional **server** secrets,
+not image keys. Never put keys in chat, source files, issues or commits; use the local
+<code>.env</code> only.
+
 | Variable | Default | Purpose |
 |---|---|---|
 | <code>DATA_DIR</code> | <code>./data</code> | SQLite database, uploads, revision artifacts, exports |

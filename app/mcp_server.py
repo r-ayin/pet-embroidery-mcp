@@ -384,18 +384,76 @@ def create_mcp_server(settings: Settings | None = None):
                 "bundled_credentials": False,
                 "provider_setup": {
                     "required_for_ai": True,
-                    "no_key_fallback": "provider=auto 会回落到 mock；direct_posterize 完全不调用 AI。",
+                    "summary": "AI 风格化至少需要配置一个生图提供商；mock 和 direct_posterize 不需要任何 Key。",
+                    "no_key_fallback": "provider=auto 找不到可用 Key 时回落到 mock；direct_posterize 完全不调用 AI。",
+                    "auto_order": ["lk888", "gemini", "openai", "fal", "mock"],
                     "current": [
                         {"id": p.get("id"), "available": p.get("available"), "model": p.get("model"), "note": p.get("note")}
                         for p in providers
                     ],
-                    "configure": [
-                        "lk888（推荐）：在项目根目录的 .env 写入 LK888_API_KEY=...，可选 LK888_IMAGE_MODEL=tt-image-2.6，然后重启服务。",
-                        "Gemini：安装 pip install -e '.[ai]'，写入 GEMINI_API_KEY=...。",
-                        "OpenAI：安装可选 AI 依赖，写入 OPENAI_API_KEY=...。",
-                        "fal：安装可选 AI 依赖，写入 FAL_KEY=...。",
+                    "choose_one": "lk888 推荐，零 SDK；Gemini / OpenAI / fal 需要先安装可选 AI 依赖。",
+                    "key_matrix": [
+                        {
+                            "provider": "lk888",
+                            "required_env": ["LK888_API_KEY"],
+                            "optional_env": ["LK888_IMAGE_MODEL（默认 tt-image-2.6）", "LK888_BASE_URL（默认 https://api.lk888.ai）", "LK888_TIMEOUT_S"],
+                            "sdk": "无需额外 SDK",
+                            "where": "lk888 账号控制台",
+                            "cost": "按张计费",
+                        },
+                        {
+                            "provider": "gemini",
+                            "required_env": ["GEMINI_API_KEY"],
+                            "optional_env": ["GEMINI_IMAGE_MODEL（默认 gemini-3.1-flash-image）"],
+                            "sdk": "pip install -e '.[ai]'",
+                            "where": "Google AI Studio",
+                            "cost": "按 Google 计费",
+                        },
+                        {
+                            "provider": "openai",
+                            "required_env": ["OPENAI_API_KEY"],
+                            "optional_env": ["OPENAI_IMAGE_MODEL（默认 gpt-image-2.5-flare）"],
+                            "sdk": "pip install -e '.[ai]'",
+                            "where": "OpenAI Platform",
+                            "cost": "按 OpenAI 计费",
+                        },
+                        {
+                            "provider": "fal",
+                            "required_env": ["FAL_KEY"],
+                            "optional_env": ["FAL_MODEL（默认 fal-ai/flux-pro/kontext）"],
+                            "sdk": "pip install -e '.[ai]'",
+                            "where": "fal.ai Dashboard",
+                            "cost": "按 fal 计费",
+                        },
+                        {
+                            "provider": "mock",
+                            "required_env": [],
+                            "optional_env": ["MOCK_PROVIDER_DELAY_S"],
+                            "sdk": "无需 SDK",
+                            "where": "内置离线",
+                            "cost": "免费",
+                        },
                     ],
-                    "instructions": "不要把密钥发到对话里；由用户本人在本机 .env 中填写。",
+                    "env_template": "cp .env.example .env && chmod 600 .env\n\n# 方案 A：lk888（推荐，无需额外 SDK）\nLK888_API_KEY=在这里填你自己的 Key\nLK888_IMAGE_MODEL=tt-image-2.6\n\n# 方案 B：Gemini\n# GEMINI_API_KEY=在这里填你自己的 Key\n# GEMINI_IMAGE_MODEL=gemini-3.1-flash-image\n\n# 方案 C：OpenAI\n# OPENAI_API_KEY=在这里填你自己的 Key\n# OPENAI_IMAGE_MODEL=gpt-image-2.5-flare\n\n# 方案 D：fal\n# FAL_KEY=在这里填你自己的 Key\n# FAL_MODEL=fal-ai/flux-pro/kontext\n\n# 可选：仅公网部署时设置服务端鉴权\n# API_AUTH_TOKEN=用 openssl rand -hex 32 生成\n# UPLOAD_TOKEN_SECRET=可留空，默认复用 API_AUTH_TOKEN",
+                    "install": "lk888 只需 pip install -e .；Gemini / OpenAI / fal 先执行 pip install -e '.[ai]'。",
+                    "env_loading": "服务从项目根目录的 .env 读取配置；修改后必须重启服务。",
+                    "verify": [
+                        "重启服务后调用 get_embroidery_setup_guide 或 list_style_presets_and_options，确认目标 provider 的 available=true。",
+                        "显式传 provider='lk888' 等名称时，如果未配置会返回 ProviderUnavailable，不会静默换模型。",
+                        "provider='auto' 会按 lk888 → gemini → openai → fal → mock 顺序选择。",
+                    ],
+                    "troubleshooting": {
+                        "401/403": "Key 错误、过期或无权限；重新生成并更新 .env，不要重试旧 Key。",
+                        "402": "账户余额不足；充值或换 provider，不要连续重试。",
+                        "ProviderUnavailable": "对应 Key 未填，或 Gemini/OpenAI/fal 的可选 SDK 未安装。",
+                        "auto 变成 mock": "没有任何 provider 的 available=true；检查 .env 是否在项目根目录、变量名和重启。",
+                    },
+                    "optional_server_keys": [
+                        "API_AUTH_TOKEN：可选，保护 REST API 和 /mcp；不是生图 Key，公网部署时建议设置。",
+                        "UPLOAD_TOKEN_SECRET：可选，签名上传链接的 HMAC 密钥；留空时复用 API_AUTH_TOKEN。",
+                        "ALLOW_LOCAL_PATHS：可选，公网部署建议 false，避免读取服务器本地文件。",
+                    ],
+                    "instructions": "不要把密钥发到对话里；由用户本人在本机 .env 中填写，并把权限设为 600。",
                 },
                 "secret_policy": {
                     "env_file": ".env（已被 .gitignore 忽略，权限建议 600）",
