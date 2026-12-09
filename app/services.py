@@ -512,8 +512,12 @@ class EmbroideryService:
             digitized = output.digitize
             stitch_paths = {fmt: self.rel_path(path) for fmt, path in digitized.stitch_paths.items()}
             primary_rel = self.rel_path(digitized.primary_path)
-            stats = {**digitized.stats, "thread_palette": None}
+            stats = {**digitized.stats}
             stats.pop("thread_palette", None)
+            if digitized.editable_svg_path and digitized.editable_svg_path.exists():
+                stats["editable_svg_rel"] = self.rel_path(digitized.editable_svg_path)
+            if digitized.regions_json_path and digitized.regions_json_path.exists():
+                stats["regions_json_rel"] = self.rel_path(digitized.regions_json_path)
 
             self.db.complete_revision(
                 project["id"],
@@ -685,11 +689,15 @@ class EmbroideryService:
         if reused is None:
             reused = []
         base_asset = self.db.get_asset(project["base_asset_id"]) if project.get("base_asset_id") else None
+        editable_svg_rel = (stats or {}).get("editable_svg_rel") or ""
+        regions_json_rel = (stats or {}).get("regions_json_rel") or ""
         urls = {
             "stage1_art_url": self.file_url(revision.get("stage1_art_path") or ""),
             "stage2_clean_url": self.file_url(revision.get("stage2_clean_path") or ""),
             "stitch_preview_url": self.file_url(revision.get("preview_path") or ""),
             "embroidery_file_url": self.file_url(stitch_paths.get(config.output_format) or revision.get("stitch_path") or ""),
+            "editable_svg_url": self.file_url(editable_svg_rel),
+            "regions_json_url": self.file_url(regions_json_rel),
             "worksheet_url": self.file_url(revision.get("worksheet_path") or ""),
             "worksheet_json_url": self.file_url(revision.get("worksheet_json_path") or ""),
             "original_photo_url": self.file_url(base_asset["rel_path"]) if base_asset else "",
@@ -711,6 +719,7 @@ class EmbroideryService:
             "thread_palette": palette,
             "linter_report": linter,
             "stitch_stats": stats,
+            "region_count": int((stats or {}).get("region_count") or 0),
             "engine": (stats or {}).get("engine") or ((linter or {}).get("metrics") or {}).get("engine", ""),
             "files": sorted(stitch_paths),
             "download_urls": urls["download_urls"],
@@ -800,9 +809,19 @@ class EmbroideryService:
                 if path.exists():
                     archive.write(path, f"{folder}/design.{fmt}")
                     included.append(path.name)
+            rev_stats = revision.get("stitch_stats") or {}
+            rev_dir = self.revision_dir(project_id, resolved)
+            svg_rel = rev_stats.get("editable_svg_rel") or (
+                self.rel_path(rev_dir / "design_editable.svg") if (rev_dir / "design_editable.svg").exists() else ""
+            )
+            regions_rel = rev_stats.get("regions_json_rel") or (
+                self.rel_path(rev_dir / "regions.json") if (rev_dir / "regions.json").exists() else ""
+            )
             extras = [
                 ("stage3_preview.png", revision.get("preview_path"), "stitch_preview.png"),
                 ("stage2_clean.png", revision.get("stage2_clean_path"), "stage2_clean.png"),
+                ("design_editable.svg", svg_rel, "design_editable.svg"),
+                ("regions.json", regions_rel, "regions.json"),
                 ("worksheet.html", revision.get("worksheet_path"), "worksheet.html"),
                 ("worksheet.json", revision.get("worksheet_json_path"), "worksheet.json"),
             ]

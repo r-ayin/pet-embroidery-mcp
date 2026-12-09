@@ -232,6 +232,47 @@ def _kmeans_quantize(
     return labels, centers_rgb
 
 
+def _smooth_label_boundaries(
+    labels: np.ndarray,
+    num_labels: int,
+    strength: float,
+) -> np.ndarray:
+    """Clean 1-2 px anti-aliased fringe slivers on interior foreground label boundaries.
+
+    Preserves the outer foreground alpha mask (background stays -1) and skips when
+    denoise_strength <= 0 so synthetic flat inputs stay byte-exact.
+    """
+
+    if strength <= 0.05 or num_labels <= 1:
+        return labels
+    working = labels.astype(np.int32, copy=True)
+    foreground = working >= 0
+    passes = 2 if strength >= 0.5 else 1
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    for _ in range(passes):
+        # Compute per-label 3x3 neighbour vote counts inside the foreground.
+        counts = np.zeros((num_labels, working.shape[0], working.shape[1]), dtype=np.uint8)
+        for idx in range(num_labels):
+            mask = (working == idx).astype(np.uint8)
+            if not mask.any():
+                continue
+            counts[idx] = cv2.filter2D(mask, cv2.CV_8U, kernel, borderType=cv2.BORDER_CONSTANT)
+        # Subtract self from own vote to measure 8-neighbour support.
+        own_counts = np.take_along_axis(
+            counts, np.clip(working, 0, num_labels - 1)[None, :, :], axis=0
+        )[0]
+        own_neighbors = np.where(foreground, np.maximum(0, own_counts.astype(np.int16) - 1), 8)
+        # Reassign isolated fringe pixels (<= 3 matching 8-neighbours) whose dominant
+        # neighbour has clear majority (>= 5 of 9 in 3x3).
+        dominant_label = np.argmax(counts, axis=0)
+        dominant_count = np.max(counts, axis=0)
+        replace_mask = foreground & (own_neighbors <= 3) & (dominant_count >= 5)
+        if not replace_mask.any():
+            break
+        working[replace_mask] = dominant_label[replace_mask]
+    return working
+
+
 def _remove_specks(
     labels: np.ndarray,
     min_region_px: int,
@@ -252,13 +293,23 @@ def _remove_specks(
             count, components, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
             if count <= 1:
                 continue
+            height, width = working.shape
             for component in range(1, count):
                 area = int(stats[component, cv2.CC_STAT_AREA])
                 if area >= min_region_px:
                     continue
-                component_mask = (components == component).astype(np.uint8)
-                ring = cv2.dilate(component_mask, kernel, iterations=1) - component_mask
-                neighbour_labels = working[(ring > 0) & (working != label)]
+                bx = int(stats[component, cv2.CC_STAT_LEFT])
+                by = int(stats[component, cv2.CC_STAT_TOP])
+                bw = int(stats[component, cv2.CC_STAT_WIDTH])
+                bh = int(stats[component, cv2.CC_STAT_HEIGHT])
+                x0 = max(0, bx - 1)
+                y0 = max(0, by - 1)
+                x1 = min(width, bx + bw + 1)
+                y1 = min(height, by + bh + 1)
+                sub_comp = (components[y0:y1, x0:x1] == component).astype(np.uint8)
+                ring = cv2.dilate(sub_comp, kernel, iterations=1) - sub_comp
+                sub_work = working[y0:y1, x0:x1]
+                neighbour_labels = sub_work[(ring > 0) & (sub_work != label)]
                 if neighbour_labels.size:
                     values, counts = np.unique(neighbour_labels, return_counts=True)
                     target = int(values[int(np.argmax(counts))])
@@ -268,7 +319,7 @@ def _remove_specks(
                         continue
                     values, counts = np.unique(flat, return_counts=True)
                     target = int(values[int(np.argmax(counts))])
-                working[component_mask > 0] = target
+                sub_work[sub_comp > 0] = target
                 removed += 1
                 changed = True
         if not changed:
@@ -328,6 +379,10 @@ def quantize_image(
     labels_flat, centers = _kmeans_quantize(foreground_rgb, config.max_colors)
     labels = np.full((height, width), -1, dtype=np.int32)
     labels[foreground] = labels_flat.reshape(-1)
+
+    # Smooth 1-2 px anti-aliased boundary fringes before speck merging so jagged
+    # transitions between two tones do not turn into dozens of tiny sliver islands.
+    labels = _smooth_label_boundaries(labels, len(centers), config.denoise_strength)
 
     # Remove specks before and after thread snapping (snapping can merge but never
     # create new isolated regions, the second pass is cheap insurance).
@@ -415,7 +470,17 @@ def _labels_to_colors_multi(
     colors: list[dict[str, Any]] = []
     for index, rgb in enumerate(unique_colors):
         rgb_tuple = tuple(int(v) for v in rgb)
-        cluster_hex = rgb_to_hex(rgb_tuple)
+        # Recover weighted pre-snap cluster colour & true CIELAB distance for reporting.
+        member_clusters = [c_idx for c_idx in range(len(final_rgb)) if int(label_to_unique[c_idx]) == index]
+        if member_clusters:
+            weights = np.array([max(1, int((labels == c_idx).sum())) for c_idx in member_clusters], dtype=np.float64)
+            orig_rgb = np.average(centers[member_clusters], axis=0, weights=weights)
+            orig_tuple = tuple(int(round(v)) for v in orig_rgb)
+            cluster_hex = rgb_to_hex(orig_tuple)
+            true_lab_dist = float(np.linalg.norm(rgb_to_lab(orig_tuple) - rgb_to_lab(rgb_tuple)))
+        else:
+            cluster_hex = rgb_to_hex(rgb_tuple)
+            true_lab_dist = 0.0
         match = nearest_thread(rgb_tuple, thread_brand) if thread_brand and thread_brand != "none" else None
         colors.append(
             {
@@ -425,7 +490,7 @@ def _labels_to_colors_multi(
                 "thread_hex": match["hex"] if match else cluster_hex,
                 "rgb": rgb_tuple,
                 "area_pct": round(100.0 * float(counts[index]) / max(1, total), 2),
-                "lab_distance": round(match["distance"], 2) if match else 0.0,
+                "lab_distance": round(true_lab_dist, 2) if match else 0.0,
                 "pixel_count": int(counts[index]),
             }
         )

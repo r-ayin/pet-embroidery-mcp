@@ -46,7 +46,25 @@ STAGE3_FIELDS: tuple[str, ...] = (
     "fabric_preset",
     "output_format",
     "hoop_size_mm",
+    "region_overrides",
 )
+
+
+class RegionOverride(BaseModel):
+    """Per-region or per-color override for non-destructive Stage-3 post-editing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    angle_deg: float | None = Field(default=None, ge=0.0, lt=180.0)
+    density_mm: float | None = Field(default=None, ge=0.2, le=1.5)
+    pull_comp_mm: float | None = Field(default=None, ge=0.0, le=1.5)
+    stitch_style: StitchStyle | None = None
+    underlay: Underlay | None = None
+    thread_hex: str | None = None
+    thread_code: str | None = None
+    thread_name: str | None = None
+    z_layer: int | None = Field(default=None, ge=1, le=5)
 
 
 class ProjectConfig(BaseModel):
@@ -85,6 +103,7 @@ class ProjectConfig(BaseModel):
     fabric_preset: FabricPreset = "cotton"
     output_format: OutputFormat = "pes"
     hoop_size_mm: str = "100x100"
+    region_overrides: dict[str, RegionOverride] = Field(default_factory=dict)
 
     @field_validator("hoop_size_mm")
     @classmethod
@@ -115,18 +134,34 @@ class ProjectConfig(BaseModel):
 
     def merged(self, overrides: dict[str, Any]) -> "ProjectConfig":
         clean = {k: v for k, v in overrides.items() if v is not None}
+        if "region_overrides" in clean and isinstance(clean["region_overrides"], dict):
+            incoming = clean["region_overrides"]
+            if not incoming:
+                clean["region_overrides"] = {}
+            else:
+                merged_regions = {k: v.model_dump() for k, v in self.region_overrides.items()}
+                for rk, rv in incoming.items():
+                    if rv is None:
+                        merged_regions.pop(rk, None)
+                    elif isinstance(rv, RegionOverride):
+                        merged_regions[rk] = rv.model_dump()
+                    else:
+                        merged_regions[rk] = rv
+                clean["region_overrides"] = merged_regions
         return ProjectConfig(**{**self.model_dump(), **clean})
 
 
 def diff_configs(base: ProjectConfig | None, new: ProjectConfig) -> dict[str, dict[str, Any]]:
-    """Return {field: {from, to}} for every value that changed."""
+    """Return {field: {from, to}} for every value that changed (JSON-serializable)."""
 
     if base is None:
         return {}
+    base_dump = base.model_dump()
+    new_dump = new.model_dump()
     changed: dict[str, dict[str, Any]] = {}
     for name in ProjectConfig.model_fields:
-        old = getattr(base, name)
-        cur = getattr(new, name)
+        old = base_dump.get(name)
+        cur = new_dump.get(name)
         if old != cur:
             changed[name] = {"from": old, "to": cur}
     return changed
@@ -162,11 +197,24 @@ class LinterMetrics(BaseModel):
     stitch_count: int = 0
     color_changes: int = 0
     jump_count: int = 0
+    trim_count: int = 0
     width_mm: float = 0.0
     height_mm: float = 0.0
     estimated_minutes: float = 0.0
+    estimated_minutes_home: float = 0.0
+    estimated_minutes_commercial: float = 0.0
     thread_colors: int = 0
     engine: str = "pyembroidery-fallback"
+    pes_version: str = ""
+    micro_stitch_count: int = 0
+    short_stitch_count: int = 0
+    long_stitch_count: int = 0
+    max_stitch_mm: float = 0.0
+    max_density_per_4mm2: int = 0
+    top_thread_m: float = 0.0
+    bobbin_thread_m: float = 0.0
+    region_count: int = 0
+    pes_sections: int = 0
 
 
 class LinterReport(BaseModel):
@@ -220,6 +268,7 @@ class ReviseRequest(BaseModel):
     fabric_preset: FabricPreset | None = None
     output_format: OutputFormat | None = None
     hoop_size_mm: str | None = None
+    region_overrides: dict[str, RegionOverride] | None = None
     force_stage_from: str = "auto"
 
     @field_validator("force_stage_from")

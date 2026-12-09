@@ -258,6 +258,7 @@ def create_mcp_server(settings: Settings | None = None):
         fabric_preset: str | None = None,
         output_format: str | None = None,
         hoop_size_mm: str | None = None,
+        region_overrides: dict[str, dict[str, Any]] | None = None,
         force_stage_from: str = "auto",
     ) -> dict[str, Any]:
         """Create a new revision with partial overrides, reusing cached pipeline stages.
@@ -267,7 +268,10 @@ def create_mcp_server(settings: Settings | None = None):
         - max_colors / min_region_px / bg_removal / thread_brand / denoise_strength
           changes -> Stage 2+3 only (previous stage1_art.png is reused, no AI cost)
         - stitch_style / outline_mode / pull_comp_mm / underlay / density_mm / width_mm /
-          fabric_preset / output_format / hoop_size_mm -> Stage 3 only
+          fabric_preset / output_format / hoop_size_mm / region_overrides -> Stage 3 only
+        - region_overrides accepts {region_id_or_color_key: {enabled, angle_deg, density_mm,
+          pull_comp_mm, stitch_style, underlay, thread_hex, thread_code, thread_name, z_layer}}
+          using IDs from regions.json (or 'color:035' for all regions of one thread code).
         - generation_mode='direct_posterize' skips Stage 1 entirely
         Use edit_mode='refine_previous' with prompt_delta for local edits such as
         'make the collar blue' or 'give the ears a sharper tip'. Use base_revision_id to
@@ -296,6 +300,7 @@ def create_mcp_server(settings: Settings | None = None):
             "fabric_preset": fabric_preset,
             "output_format": output_format,
             "hoop_size_mm": hoop_size_mm,
+            "region_overrides": region_overrides,
             "force_stage_from": force_stage_from,
         }
         overrides = {key: value for key, value in raw.items() if value is not None and key not in ("force_stage_from",)}
