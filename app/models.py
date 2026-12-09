@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-GenerationMode = Literal["ai_flat_patch", "ai_custom_prompt", "direct_posterize"]
+GenerationMode = Literal["ai_flat_patch", "ai_custom_prompt", "ai_planned", "direct_posterize"]
 EditMode = Literal["from_raw", "refine_previous"]
 ProviderName = Literal["auto", "lk888", "gemini", "openai", "fal"]
 BgRemoval = Literal["auto_white", "rembg", "none"]
@@ -27,6 +27,8 @@ STAGE1_FIELDS: tuple[str, ...] = (
     "prompt_delta",
     "style_ref_asset_id",
     "edit_mode",
+    "thread_plan",
+    "auto_recommend",
 )
 STAGE2_FIELDS: tuple[str, ...] = (
     "max_colors",
@@ -79,11 +81,15 @@ class ProjectConfig(BaseModel):
     # Stage 1 - AI stylization
     generation_mode: GenerationMode = "ai_flat_patch"
     provider: ProviderName = "auto"
-    style_preset: str = "flat_patch"
+    style_preset: str = "korean_soft"
     custom_prompt: str = ""
     prompt_delta: str = ""
     style_ref_asset_id: str | None = None
     edit_mode: EditMode = "from_raw"
+    # Stage 0 - automatic plan (generation_mode="ai_planned"). Derived from the photo;
+    # locks Stage-1 palette and supplies recommended stitch settings.
+    thread_plan: dict[str, Any] | None = None
+    auto_recommend: bool = True
 
     # Stage 2 - deterministic quantization
     max_colors: int = Field(default=6, ge=2, le=12)
@@ -222,6 +228,7 @@ class LinterReport(BaseModel):
     metrics: LinterMetrics = Field(default_factory=LinterMetrics)
     warnings: list[LinterWarning] = Field(default_factory=list)
     hoop_size_mm: str = "100x100"
+    visual_check: dict[str, Any] | None = None
 
     @property
     def warning_count(self) -> int:

@@ -102,6 +102,7 @@ REVISION_JSON_FIELDS = {
 }
 REVISION_UPDATE_FIELDS = {
     "status",
+    "config_json",
     "stages_planned_json",
     "stages_executed_json",
     "reused_stages_json",

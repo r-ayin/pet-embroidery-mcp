@@ -49,6 +49,7 @@ class QuantizeResult:
     bg_mode_used: str = "auto_white"
     cluster_count: int = 0
     palette_source: str = "cluster"
+    visual_check: dict[str, Any] | None = None
 
 
 def _resize(image: np.ndarray, working_size: int) -> np.ndarray:
@@ -376,7 +377,26 @@ def quantize_image(
     rgb = cv2.cvtColor(denoised, cv2.COLOR_BGR2RGB)
     foreground_rgb = rgb[foreground]
 
-    labels_flat, centers = _kmeans_quantize(foreground_rgb, config.max_colors)
+    visual: dict[str, Any] | None = None
+    plan = config.thread_plan or {}
+    plan_palette = plan.get("palette") or []
+    if plan_palette:
+        # Plan-first: the artwork was generated against this exact palette, so we
+        # snap to the planned threads directly (no free K-Means dimensionality drop).
+        from app.pipeline.auto_plan import visual_check
+
+        visual = visual_check(rgb, alpha, plan_palette)
+        centers = np.array([rec["rgb"] for rec in plan_palette], dtype=np.float64)
+        plan_lab = rgb_to_lab(centers).astype(np.float32)
+        all_lab = rgb_to_lab(foreground_rgb).astype(np.float32)
+        labels_flat = np.empty(len(all_lab), dtype=np.int32)
+        chunk = 200_000
+        for start in range(0, len(all_lab), chunk):
+            block = all_lab[start : start + chunk]
+            d = np.linalg.norm(block[:, None, :] - plan_lab[None, :, :], axis=2)
+            labels_flat[start : start + chunk] = d.argmin(axis=1)
+    else:
+        labels_flat, centers = _kmeans_quantize(foreground_rgb, config.max_colors)
     labels = np.full((height, width), -1, dtype=np.int32)
     labels[foreground] = labels_flat.reshape(-1)
 
@@ -427,6 +447,7 @@ def quantize_image(
         bg_mode_used=bg_mode_used,
         cluster_count=len(colors),
         palette_source=config.thread_brand,
+        visual_check=visual,
     )
     log.info(
         "stage2: %sx%s fg=%.2f colors=%s specks_removed=%s bg=%s",

@@ -27,18 +27,48 @@ log = logging.getLogger(__name__)
 
 MCP_INSTRUCTIONS = """Pet Photo to Embroidery turns a photo of a pet into machine-ready embroidery files.
 
+MANDATORY ONBOARDING (before calling ANY tool on a user's first use):
+- First call get_embroidery_setup_guide and read its "beginner_onboarding" block.
+- BEFORE doing any work, introduce the project/MCP to the user in plain, beginner-friendly
+  language. Assume the user knows NOTHING about embroidery, MCP, or this codebase. Cover, in order:
+  (a) what this project/MCP is and what it does for them (one sentence + a simple analogy);
+  (b) what software & services are involved (local Python server, the AI image service, the
+      digitizer engine, viewers like ZigZag Studio / a browser, and the embroidery machine);
+  (c) what input they must provide (a pet photo; optional style/colours/size) and what is already
+      configured for them (image-provider key in local .env - never ask them to paste a key);
+  (d) what they can adjust (style, colour count, stitch type, outline, density, size, thread brand,
+      local edits, rollback);
+  (e) what output they will get (artwork PNG, quantised PNG, stitch preview PNG, machine file
+      PES/DST/etc., printable worksheet, ZIP bundle).
+- Explain every technical term the first time it appears (thread colour, stitch, tatami, satin,
+  jump stitch, colour change, PES, hoop). Never assume prior knowledge.
+
+STYLE FIRST (before auto-planning / any generation):
+- ALWAYS ask the user their style preference BEFORE running ai_planned or any generation.
+- The DEFAULT style is korean_soft (韩系柔绘: gentle Korean stationery look, outline-free,
+  identity-faithful). Present the available styles in plain language with what each looks like,
+  recommend korean_soft as the default, and let the user pick or accept the default.
+- Only after the user confirms a style (or accepts the default) proceed to plan/generate.
+
+PER-STEP BEGINNER GUIDANCE (every step, not just the first):
+- Before each tool call, say in one plain sentence what you are about to do and why.
+- After each result, explain in plain words what it means and what the user can do next.
+- When showing numbers (stitch count, colour changes, mm), translate them into everyday meaning
+  (e.g. "about 13 minutes of sewing", "6 thread colours to load").
+
 New-user setup:
-0. Call get_embroidery_setup_guide first. Explain that this server ships with no bundled image
-   provider credentials and refuses to start unless the user configures at least one
-   lk888/Gemini/OpenAI/fal key. There is no offline or no-key fallback. Never ask the user to paste a
-   key into chat; tell them to put it in the local .env file (gitignored). Show the current default
-   painterly prompt and ask whether they want to keep or change it before the first generation.
+0. The server ships with no bundled image-provider credentials and refuses to start unless at
+   least one lk888/Gemini/OpenAI/fal key is configured in the local .env (gitignored). There is no
+   offline or no-key fallback. Never ask the user to paste a key into chat.
 
 Workflow:
 1. Ask the user to upload a photo (create_upload_session gives a signed /studio URL) or pass an
-   https URL / asset_id as image_source.
-2. Call start_embroidery_project with a style_preset, generation_mode, colour count and stitch settings.
-3. Poll get_job_status until status='completed'; show the preview URLs and summarise the linter report.
+   https URL / asset_id / local path as image_source.
+2. Call start_embroidery_project. Prefer generation_mode="ai_planned" (auto thread/stitch planning,
+   palette-locked generation, visual verification before output) with the confirmed style_preset
+   (default korean_soft). Colour count / stitch settings are auto-recommended in this mode.
+3. Poll get_job_status until status='completed'; show the preview URLs and summarise the linter
+   report INCLUDING visual_check (colour fidelity + background cleanliness) in plain language.
 4. For iteration call revise_embroidery_project with partial overrides. The response includes
    stages_to_run and stages_reused so you can tell the user whether paid AI generation was skipped.
    Use edit_mode='refine_previous' + prompt_delta for local edits ("make the collar blue"), and
@@ -50,6 +80,8 @@ Workflow:
 
 Never claim a preview exists before the job is completed. If a job fails, report the exact error
 and suggest a concrete fix (for example reduce max_colors, change bg_removal, or install ZigZag).
+If the visual gate rejects artwork, explain in plain words that the colours/background did not
+match the plan and what will be retried.
 """
 
 # ---------------------------------------------------------------------------
@@ -172,7 +204,7 @@ def create_mcp_server(settings: Settings | None = None):
     async def start_embroidery_project(
         image_source: str,
         generation_mode: str = "ai_flat_patch",
-        style_preset: str = "flat_patch",
+        style_preset: str = "korean_soft",
         custom_prompt: str = "",
         provider: str = "auto",
         max_colors: int = 6,
@@ -391,6 +423,52 @@ def create_mcp_server(settings: Settings | None = None):
             return {
                 "ok": True,
                 "bundled_credentials": False,
+                "beginner_onboarding": {
+                    "what_is_this": (
+                        "这是一个『宠物照片 → 绣花文件』的本机服务。你给一张猫狗等宠物的照片，"
+                        "它先把它画成适合刺绣的扁平色块画稿，再翻译成绣花机能读的针迹文件。"
+                        "打个比方：像把照片先变成『填色画』，再变成『缝纫机走的路线图』。"
+                        "MCP 是让 AI 助手（比如 Qoder）能直接调用这套能力的接口；你只管说人话，助手来操作。"
+                    ),
+                    "software_and_services": [
+                        "本机 Python 服务（FastAPI + MCP）：跑在你电脑上，地址 http://127.0.0.1:8000，负责整条流水线。",
+                        "AI 生图服务（默认 lk888 / tt-image-2.6）：把照片画成刺绣风画稿，按张计费（约 0.03 元/张）。",
+                        "数字化引擎（ZigZag 或内置 pyembroidery）：把色块画稿变成真实针迹（PES v6 精确线色）。",
+                        "查看软件：ZigZag Studio（本机已装，可开 PES 看针迹）、浏览器（看预览图/工单）、Inkscape（编辑 SVG）。",
+                        "绣花机：最终读 PES/DST 等文件上机绣（Brother 系读 PES）。",
+                    ],
+                    "inputs_needed": [
+                        "必填：一张宠物照片（本地路径 / 上传 / 网址均可）。",
+                        "可选：风格（默认韩系柔绘 korean_soft）、色数、尺寸、线品牌、针法等；不填则自动推荐。",
+                        "已替你配好：生图 Key 在本机 .env，无需你再提供；切勿把 Key 发进对话。",
+                    ],
+                    "adjustments": [
+                        "风格：韩系柔绘(默认)/平涂布贴/极简线稿/复古徽章/可爱Q版/线绘色块。",
+                        "颜色：色数 2-12、线品牌 Brother/DMC/Madeira（自动吸附真实线号）。",
+                        "针法：填充/轮廓/十字绣等；轮廓：无/单线/三线/缎面；密度、尺寸、绣绷。",
+                        "局部修改：『项圈改蓝色』等（只重画局部）；回滚：回到任意历史版本。",
+                        "只改针线参数不重新生图、不扣费；改风格/提示词才重新生图。",
+                    ],
+                    "outputs": [
+                        "画稿 PNG（AI 风格化）、量化稿 PNG（实际用的线色）。",
+                        "针迹预览 PNG（绣出来的模拟效果）。",
+                        "机器文件 PES/DST/JEF/VP3/EXP（PES v6 内嵌精确线色）。",
+                        "生产工单 worksheet.html（可打印，含线序/线号/尺寸/预计时间）。",
+                        "ZIP 打包（以上全部 + 可编辑 SVG + 分区数据）。",
+                    ],
+                    "default_style": "korean_soft",
+                    "ask_style_first": True,
+                    "glossary": {
+                        "线色/线号": "绣线的颜色编号，如 Brother 038=杏色；机器按你穿的线绣，文件颜色只是提示。",
+                        "针法": "针走的方式：填充=铺满色块，轮廓=只走边，十字绣=交叉小十字。",
+                        "榻榻米": "一种蛇形铺满的填充针法，像榻榻米纹理。",
+                        "缎面": "光滑粗边框针法，适合布贴边缘。",
+                        "跳针": "针不绣、空移到下一处的次数；太多要剪线、易挂线。",
+                        "换色": "绣到一半换另一种线色的次数；越少越省事。",
+                        "PES": "Brother 绣花机读的文件格式；v6 能存精确颜色。",
+                        "绣绷": "夹住布的框，尺寸如 100x100mm，设计不能超出。",
+                    },
+                },
                 "provider_setup": {
                     "required_for_ai": True,
                     "summary": "必须配置至少一个生图提供商；没有 Key 服务拒绝启动，不存在离线或免费兜底。",

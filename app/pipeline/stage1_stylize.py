@@ -49,6 +49,7 @@ def run_stage1(
         custom_prompt=config.custom_prompt,
         prompt_delta=config.prompt_delta,
         edit_mode=config.edit_mode,
+        thread_plan=config.thread_plan,
     )
 
     raw_bytes = raw_image_path.read_bytes()

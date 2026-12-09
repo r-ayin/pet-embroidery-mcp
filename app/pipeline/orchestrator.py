@@ -190,6 +190,31 @@ async def run_pipeline(
             raise RuntimeError(f"style reference asset {config.style_ref_asset_id} not found")
         style_ref_path = service.abs_path(ref_asset["rel_path"])
 
+    # -- stage 0: automatic plan (plan-first mode) --------------------------
+    visual: dict[str, Any] | None = None
+    if config.generation_mode == "ai_planned" and ("stage1" in planned or not config.thread_plan):
+        from app.pipeline.auto_plan import recommend_plan
+
+        report(3, "stage0", "正在分析原图并自动推荐线色/针法…")
+        plan = await asyncio.to_thread(
+            recommend_plan,
+            raw_path.read_bytes(),
+            thread_brand=config.thread_brand,
+            style_preset=config.style_preset,
+            working_size=settings.working_size,
+        )
+        updates: dict[str, Any] = {"thread_plan": plan}
+        if config.auto_recommend:
+            updates.update(
+                max_colors=plan["max_colors"],
+                stitch_style=plan["stitch_style"],
+                outline_mode=plan["outline_mode"],
+                region_overrides=plan["region_overrides"],
+            )
+        config = ProjectConfig.model_validate({**config.model_dump(), **updates})
+        db.update_revision(project_id, revision_id, config_json=service.dumps(config.model_dump()))
+        log.info("revision %s stage0 plan: %s colours, rationale=%s", revision_id, plan["max_colors"], plan["rationale"])
+
     # -- stage 1 -----------------------------------------------------------
     if "stage1" in planned:
         if config.generation_mode == "direct_posterize":
@@ -250,6 +275,12 @@ async def run_pipeline(
         )
         stage2_rel = service.rel_path(stage2_output)
         palette = quantized.colors
+        visual = quantized.visual_check
+        if visual is not None and not visual.get("passed", False):
+            # Visual gate: reject off-palette / dirty-background art BEFORE digitizing.
+            raise RuntimeError(
+                "视觉校验未通过，已阻止出稿：" + "; ".join(visual.get("warnings") or ["unknown"])
+            )
         db.update_revision(
             project_id,
             revision_id,
@@ -263,6 +294,7 @@ async def run_pipeline(
             raise RuntimeError("Stage 3 needs a quantized image but no parent revision provides one")
         stage2_rel = parent["stage2_clean_path"]
         palette = parent.get("thread_palette") or []
+        visual = (parent.get("linter") or {}).get("visual_check")
         reused.append("stage2")
 
     # -- stage 3 -----------------------------------------------------------
@@ -281,6 +313,10 @@ async def run_pipeline(
         project_id=project_id,
         revision_id=revision_id,
     )
+
+    if visual is not None:
+        digitized.linter.visual_check = visual
+        digitized.linter.passed = bool(digitized.linter.passed and visual.get("passed", False))
 
     stitch_paths = {fmt: service.rel_path(path) for fmt, path in digitized.stitch_paths.items()}
     report(94, "stage3", "正在渲染针迹预览、质检报告和工单…")

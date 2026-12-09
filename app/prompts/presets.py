@@ -69,6 +69,33 @@ class StylePreset:
 
 
 STYLE_PRESETS: dict[str, StylePreset] = {
+    "korean_soft": StylePreset(
+        id="korean_soft",
+        name="Korean Soft",
+        name_zh="韩系柔绘",
+        summary="Gentle Korean stationery-style portrait, identity-faithful, outline-free pastel blocks.",
+        summary_zh="韩系文具插画风：忠实还原宠物原貌，无勾边，柔和粉彩色块。",
+        max_colors=6,
+        stitch_style="fill",
+        outline_mode="none",
+        tags=("korean", "soft", "no-outline", "cute"),
+        prompt="""Two images may be provided. IMAGE 1 is the pet source photo; IMAGE 2 (when present)
+is the style reference. TASK: redraw the pet from IMAGE 1 in a gentle Korean stationery
+illustration style (borrow line quality, palette and softness from IMAGE 2 when present).
+IDENTITY (from the source photo only): keep the pet's real species, natural proportions,
+real head and ear shape, real eye shape and expression, true coat colours and every
+distinctive marking - do not chibi-fy, do not enlarge the head, do not change markings;
+the pet must remain recognisably itself.
+STYLE: soft Korean pastel illustration - warm apricot-cream base coat, milky ivory highlights,
+soft blush accents on cheeks and inner ears, gentle cocoa for ears and paws, small flat
+black eyes with one white catchlight each. The style may borrow delicate accent colours
+(sky blue, soft navy, muted brown) from the style reference where they clarify the design.
+ABSOLUTELY NO OUTLINE: no contour stroke, no border line, no dark edge around the
+silhouette or any colour shape; flat colour blocks meet edge to edge, outline-free like
+watercolour-paper illustration. Flat shapes only, no gradients, no shading, no texture;
+every colour region large and clean enough to embroider. Pure flat white background with
+generous margin. Sweet, gentle, airy Korean cute style.""",
+    ),
     "flat_patch": StylePreset(
         id="flat_patch",
         name="Flat Patch",
@@ -215,6 +242,12 @@ GENERATION_MODES: dict[str, dict[str, Any]] = {
         "description": "与预设模式相同，但由 custom_prompt / prompt_delta 控制画面方向。",
         "runs_stage1": True,
     },
+    "ai_planned": {
+        "id": "ai_planned",
+        "name": "AI 规划先行（自动线色/针法）",
+        "description": "先分析原图自动推荐真实线色与针法，锁定调色板后再生图，出稿前做视觉校验。",
+        "runs_stage1": True,
+    },
     "direct_posterize": {
         "id": "direct_posterize",
         "name": "直接海报化（不调用 AI）",
@@ -225,7 +258,36 @@ GENERATION_MODES: dict[str, dict[str, Any]] = {
 
 
 def get_preset(preset_id: str) -> StylePreset:
-    return STYLE_PRESETS.get(preset_id or "", STYLE_PRESETS["flat_patch"])
+    return STYLE_PRESETS.get(preset_id or "", STYLE_PRESETS["korean_soft"])
+
+
+def locked_palette_section(thread_plan: dict[str, Any] | None) -> str:
+    """Instruction block that pins Stage-1 output to the planned real thread colours."""
+    if not thread_plan or not thread_plan.get("palette"):
+        return ""
+    lines = []
+    for rec in thread_plan["palette"]:
+        hex_val = rec.get("thread_hex") or rec.get("cluster_hex")
+        name = rec.get("thread_name") or "thread"
+        code = rec.get("thread_code") or ""
+        role = rec.get("role") or "mid"
+        lines.append(f"- {hex_val}  {name} ({code})  role={role}")
+    palette_block = "\n".join(lines)
+    return f"""LOCKED THREAD PALETTE (plan-first, non-negotiable):
+The artwork MUST be composed of EXACTLY these flat thread colours and no others:
+{palette_block}
+
+COLOUR AUTHORITY: this palette OVERRIDES every other colour instruction in this prompt,
+including any hues, pastels or colour names suggested by the style description above.
+Reproduce the pet's true coat colours using ONLY the threads listed here.
+
+RULES:
+1. Use ONLY the hex colours listed above as solid flat regions. Do not invent intermediate
+   hues, tints, gradients or anti-aliased blends between them.
+2. Respect the roles: base = main coat, highlight = light areas, shadow = dark areas.
+3. Every colour region must be a single clean shape large enough to embroider.
+4. Background stays pure #FFFFFF (it is not part of the palette).
+5. The downstream digitizer will snap to these exact threads; any off-palette colour is a defect."""
 
 
 def compose_prompt(
@@ -233,6 +295,7 @@ def compose_prompt(
     custom_prompt: str = "",
     prompt_delta: str = "",
     edit_mode: str = "from_raw",
+    thread_plan: dict[str, Any] | None = None,
 ) -> str:
     """Compose the final Stage-1 instruction.
 
@@ -244,6 +307,7 @@ def compose_prompt(
     chosen = get_preset(preset)
     custom = (custom_prompt or "").strip()
     delta = (prompt_delta or "").strip()
+    locked = locked_palette_section(thread_plan)
     if not custom and edit_mode != "refine_previous" and chosen.id == "painterly_thread_blocks":
         custom = PAINTERLY_DEFAULT_PROMPT
 
@@ -268,6 +332,8 @@ RULES FOR THIS EDIT:
 BASE STYLE REMINDER ({chosen.name}):
 {chosen.prompt}
 
+{locked}
+
 {GLOBAL_EMBROIDERY_CONSTRAINTS}
 {NEGATIVE_PROMPT}
 """
@@ -280,10 +346,13 @@ BASE STYLE REMINDER ({chosen.name}):
         sections.append(f"ADDITIONAL ART DIRECTION FROM THE USER (must stay embroidery-safe):\n{custom}")
     if delta:
         sections.append(f"ACCENT / DETAIL TO EMPHASISE: {delta}")
+    if locked:
+        sections.append(locked)
     sections.append(GLOBAL_EMBROIDERY_CONSTRAINTS)
     sections.append(NEGATIVE_PROMPT)
+    budget = (thread_plan or {}).get("max_colors") or chosen.max_colors
     sections.append(
-        f"COLOUR BUDGET: at most {chosen.max_colors} distinct flat colours excluding pure white."
+        f"COLOUR BUDGET: at most {budget} distinct flat colours excluding pure white."
     )
     return "\n\n".join(sections)
 

@@ -55,6 +55,51 @@ class Lk888Provider(ImageProvider):
             "Accept-Language": "zh-CN",
         }
 
+    def _looks_like_gateway_block(self, response: httpx.Response) -> bool:
+        # 企业安全网关对已加白域名仍会间歇性返回 HTML 403 拦截页；真实 lk888
+        # 错误响应是 JSON。命中拦截页时等几秒重试，可落到放行的网关节点。
+        if response.status_code < 400:
+            return False
+        return "json" not in response.headers.get("content-type", "").lower()
+
+    def _submit_with_retries(self, client: httpx.Client, payload: dict[str, Any]) -> httpx.Response:
+        response = httpx.Response(500)
+        deadline = time.monotonic() + max(60, self.timeout_s)
+        attempt = 0
+        while time.monotonic() < deadline:
+            attempt += 1
+            response = client.post(
+                self.base_url + "/v1/media/generate", json=payload, headers=self._headers()
+            )
+            if not self._looks_like_gateway_block(response):
+                return response
+            log.warning(
+                "lk888 提交命中网关拦截页（第 %d 次，HTTP %s），5s 后继续重试直至 %ds 超时",
+                attempt,
+                response.status_code,
+                self.timeout_s,
+            )
+            time.sleep(5.0)
+        return response
+
+    def _download_with_retries(self, client: httpx.Client, url: str) -> httpx.Response:
+        response = httpx.Response(500)
+        deadline = time.monotonic() + max(60, self.timeout_s)
+        attempt = 0
+        while time.monotonic() < deadline:
+            attempt += 1
+            response = client.get(url)
+            if not self._looks_like_gateway_block(response):
+                return response
+            log.warning(
+                "lk888 下载命中网关拦截页（第 %d 次，HTTP %s），5s 后继续重试直至 %ds 超时",
+                attempt,
+                response.status_code,
+                self.timeout_s,
+            )
+            time.sleep(5.0)
+        return response
+
     def generate(self, request: StylizeRequest) -> StylizeResult:
         if not self.is_configured():
             raise ProviderUnavailable("LK888_API_KEY 未配置")
@@ -74,7 +119,7 @@ class Lk888Provider(ImageProvider):
             # The lk888 gateway is reached directly; ignore host proxy variables that
             # may contain bracketed IPv6 NO_PROXY entries httpx cannot parse.
             with httpx.Client(timeout=timeout, follow_redirects=True, trust_env=False) as client:
-                response = client.post(self.base_url + "/v1/media/generate", json=payload, headers=self._headers())
+                response = self._submit_with_retries(client, payload)
                 if response.status_code >= 400:
                     raise ProviderError(f"lk888 生图提交失败：HTTP {response.status_code} {response.text[:400]}")
                 data = response.json()
@@ -113,7 +158,7 @@ class Lk888Provider(ImageProvider):
                 if not result_url:
                     raise ProviderError(f"lk888 生图超时（{self.timeout_s}s，最后状态 {state or 'unknown'}）")
 
-                download = client.get(result_url)
+                download = self._download_with_retries(client, result_url)
                 if download.status_code >= 400 or not download.content:
                     raise ProviderError(f"lk888 结果下载失败：HTTP {download.status_code}")
                 png, width, height = self.normalise_png(download.content, request.size)
