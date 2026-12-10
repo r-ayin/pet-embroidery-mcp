@@ -122,7 +122,12 @@ def create_app(service: EmbroideryService | None = None, settings: Settings | No
             # Let CORS answer browser preflights; preflights never carry credentials.
             return await call_next(request)
         path = request.url.path
-        protected = path == "/mcp" or path.startswith("/mcp/") or path.startswith("/api/v1/")
+        protected = (
+            path == "/mcp"
+            or path.startswith("/mcp/")
+            or path.startswith("/api/v1/")
+            or (settings.protect_files and path.startswith("/files/"))
+        )
         # Uploads have their own either-bearer-or-signed-token check in the endpoint.
         if settings.auth_enabled() and protected and not path.startswith("/api/v1/uploads"):
             supplied = ""

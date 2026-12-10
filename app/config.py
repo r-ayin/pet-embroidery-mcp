@@ -53,6 +53,7 @@ class Settings(BaseSettings):
 
     # -- security ----------------------------------------------------------
     api_auth_token: str = ""
+    protect_files: bool = False
     upload_token_secret: str = ""
     upload_token_ttl_s: int = 3600
     max_upload_mb: float = 25.0

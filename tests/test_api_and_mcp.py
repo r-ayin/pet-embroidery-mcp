@@ -367,3 +367,23 @@ def test_bad_upload_and_missing_project_errors(client: TestClient):
     assert disguised.status_code == 404
     arbitrary = client.get("/files/../../etc/passwd")
     assert arbitrary.status_code in (404, 400)
+
+
+def test_protect_files_requires_bearer_when_enabled(tmp_path):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        gemini_api_key="test-gemini",
+        allow_fallback_digitizer=True,
+        working_size=320,
+        zigzag_bin="definitely-not-installed-zigzag",
+        public_base_url="http://testserver",
+        api_auth_token="super-secret-token",
+        protect_files=True,
+    )
+    settings.ensure_directories()
+    service = EmbroideryService(settings)
+    app = create_app(service=service, settings=settings)
+    with TestClient(app) as client:
+        assert client.get("/files/assets/missing.png").status_code == 401
+        resp = client.get("/files/assets/missing.png", headers={"Authorization": "Bearer super-secret-token"})
+        assert resp.status_code == 404
