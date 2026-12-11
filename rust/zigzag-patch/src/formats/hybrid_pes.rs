@@ -11,6 +11,18 @@
 //! Footer: payload_len u32 LE | payload_crc u32 LE | magic b"ZZSVG001"
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set from the CLI's global --embed-svg switch.
+static EMBED_SVG: AtomicBool = AtomicBool::new(false);
+
+pub fn set_embed(on: bool) {
+    EMBED_SVG.store(on, Ordering::Relaxed);
+}
+
+pub fn embed_enabled() -> bool {
+    EMBED_SVG.load(Ordering::Relaxed)
+}
 
 pub const MAGIC: &[u8; 8] = b"ZZSVG001";
 pub const FOOTER_LEN: usize = 16;

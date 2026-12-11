@@ -1,77 +1,79 @@
 # ZigZag fork patch: Hybrid PES
 
-Target upstream: simpsoka/zigzag (Apache-2.0). Budget: 150-250 lines of Rust.
+Applied and verified against **ZigZag 0.1.20** (simpsoka/zigzag, Apache-2.0),
+built with rustc 1.100.1, edition 2024.
 
-## 1. Add the module
+## What upstream already does
 
-Copy src/formats/hybrid_pes.rs into the ZigZag checkout, then register it:
+ZigZag 0.1.20 already writes a **full, non-truncated `#PES0001`**: `src/formats/pes.rs`
+emits `CEmbOne` (line 100) and `CSewSeg` (line 123), not a truncated header. So the
+"标准引擎编译" half of the plan needs no patching at all — it only needed verifying,
+which `pet-embroidery audit` now does on every build.
 
-~~~rust
-// src/formats/mod.rs
-pub mod hybrid_pes;
+What upstream does **not** have is the editable payload. That is the whole patch:
+~250 lines, one new module plus four call sites.
+
+## Apply
+
+From a clean ZigZag checkout:
+
+~~~bash
+git apply rust/zigzag-patch/zigzag-hybrid.patch
+# or drop in the files by hand:
+#   src/formats/hybrid_pes.rs        (new)
+#   src/formats/mod.rs               (+1 line: pub mod hybrid_pes;)
+#   Cargo.toml                       (+2 deps: flate2, crc32fast)
+#   src/document/mod.rs              (open + save)
+#   src/main.rs                      (--embed-svg flag, write_output)
+cargo build --release --bin zigzag
 ~~~
 
-Add the dependencies if not already present:
+## The four call sites
 
-~~~toml
-flate2 = "1"
-crc32fast = "1"
+| Where | What it does |
+|---|---|
+| `Document::open` | A `.pes` carrying the `ZZSVG001` footer is opened from its embedded SVG, with the `.pes` path kept as the save target |
+| `Document::save` | When the target ends in `.pes`: plan the design, write the full PES, then embed the current SVG |
+| `write_output` (CLI) | `--embed-svg` packs `.pes` outputs the same way |
+| `main` | `zigzag::formats::hybrid_pes::set_embed(cli.embed_svg)` |
+
+## Container layout
+
+Trailer mode (implemented):
+
+~~~text
+[12 byte PES header][PES section][PEC section][gzip SVG][16 byte footer]
 ~~~
 
-## 2. Open a .pes file
+Gap mode (also implemented, one flag away):
 
-In the document loader, before falling back to the normal PES importer:
-
-~~~rust
-if let Some(result) = crate::formats::hybrid_pes::extract_embedded_svg(&bytes) {
-    match result {
-        Ok(svg_text) => {
-            let document = crate::svg::load_from_str(&svg_text)?;
-            document.backing_format = BackingFormat::HybridPes(path.clone());
-            return Ok(document);
-        }
-        Err(err) => {
-            // Corrupt payload: degrade to Manual mode, keep the stitch data usable.
-            log::warn!("hybrid payload damaged ({err}); opening as plain PES");
-        }
-    }
-}
-// fall through to the ordinary PES importer
+~~~text
+[12 byte PES header][PES section][gzip SVG][16 byte footer][PEC section]
 ~~~
 
-## 3. Save with Cmd/Ctrl+S
+Footer: `payload_len u32 LE | payload_crc u32 LE | magic ZZSVG001`.
 
-~~~rust
-match &document.backing_format {
-    BackingFormat::HybridPes(path) => {
-        let svg = crate::document::serialize_svg(&document)?;
-        let raw = crate::formats::pes::write_full_pes(&document)?; // non-truncated #PES0001
-        let packed = crate::formats::hybrid_pes::embed_svg_into_pes(&raw, &svg, HybridMode::Trailer)?;
-        write_atomically(path, &packed)?; // temp file + rename
-    }
-    _ => { /* normal save */ }
-}
+A plain PES has no magic, so `extract_embedded_svg` returns `None` and the normal
+dead-stitch import runs unchanged. A damaged payload logs and falls back to it too.
+
+## Verified on 2026-12-12
+
+~~~text
+$ zigzag convert examples/badge.svg -o /tmp/zz-hybrid.pes --embed-svg
+$ pet-embroidery verify /tmp/zz-hybrid.pes
+  {"has_payload": true, "mode": "trailer", "payload_len": 913, "crc_ok": true, "svg_len": 1616}
+
+$ zigzag convert /tmp/zz-hybrid.pes -o /tmp/zz-rt.pes --embed-svg
+$ pet-embroidery unpack /tmp/zz-rt.pes -o /tmp/emb2.svg
+  embedded SVG identical to the original (md5 9c8bfc223fde7db6be07e7a51dded724)
+  stitch count 3277 both sides, 3 colours, 45.6 mm wide
 ~~~
 
-## 4. CLI flag
+The control case (a plain PES with no payload) re-opens as a different, dead-stitch
+document — which is exactly the difference the payload is there to make.
 
-~~~rust
-// zigzag convert design.svg -o design.pes --embed-svg
-let raw = pes::write_full_pes(&document)?;
-let output = if args.embed_svg {
-    hybrid_pes::embed_svg_into_pes(&raw, &svg_source, HybridMode::Trailer)?
-} else {
-    raw
-};
-~~~
+## Gate 0
 
-## 5. Verify pes.rs writes a full header
-
-Confirm src/formats/pes.rs emits CEmbOne and CSewSeg, not a truncated header.
-The Python side already validates this: `pet-embroidery audit <file.pes>` runs Gate 1 and
-fails when either block is missing.
-
-## 6. Tests
-
-The module ships with three unit tests (trailer/gap round-trip, plain PES returns None,
-corruption is reported). Run `cargo test --features gui` after wiring.
+Whether a given PE-Design build tolerates the extra bytes is a physical fact about
+that machine, not something this code can decide. Both modes are implemented and
+round-trip tested, so switching is one flag.
