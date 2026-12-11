@@ -259,7 +259,16 @@ fn main() -> ExitCode {
                 },
                 None => sample_svg(),
             };
-            let mut pattern = sample_pattern();
+            let mut pattern = match arg_value(rest, "--pattern-json") {
+                Some(path) => match std::fs::read_to_string(&path) {
+                    Ok(text) => match serde_json::from_str::<Pattern>(&text) {
+                        Ok(parsed) => parsed,
+                        Err(err) => return fail(format!("cannot parse {}: {}", path, err)),
+                    },
+                    Err(err) => return fail(format!("cannot read {}: {}", path, err)),
+                },
+                None => sample_pattern(),
+            };
             pattern.sanitize(12.1);
             let raw = pes_core::write_pes_v1(&pattern);
             let packed = match hybrid::pack(&raw, &svg_text, mode) {

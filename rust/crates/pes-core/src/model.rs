@@ -135,19 +135,19 @@ impl Pattern {
                 if prev.x == s.x && prev.y == s.y && s.command != Command::End {
                     continue;
                 }
-                if s.command == Command::Jump {
-                    let (dx, dy) = (s.x - prev.x, s.y - prev.y);
-                    if dx.abs() > limit || dy.abs() > limit {
-                        let steps = ((dx.abs().max(dy.abs()) as f64) / limit as f64).ceil() as i32;
-                        for i in 1..=steps {
-                            out.push(Stitch::jump(
-                                prev.x + dx * i / steps,
-                                prev.y + dy * i / steps,
-                            ));
-                        }
-                        last = Some(s);
-                        continue;
-                    }
+            }
+            // The head of the pattern travels from the machine origin, so it needs
+            // splitting as well. Machines reject any single step longer than the
+            // limit, whether the source called it a stitch or a jump.
+            let prev = last.unwrap_or(Stitch::jump(0, 0));
+            let (dx, dy) = (s.x - prev.x, s.y - prev.y);
+            if dx.abs() > limit || dy.abs() > limit {
+                let steps = ((dx.abs().max(dy.abs()) as f64) / limit as f64).ceil() as i32;
+                for i in 1..steps {
+                    out.push(Stitch::jump(
+                        prev.x + dx * i / steps,
+                        prev.y + dy * i / steps,
+                    ));
                 }
             }
             out.push(s);

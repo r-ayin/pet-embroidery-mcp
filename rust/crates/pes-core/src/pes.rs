@@ -227,6 +227,7 @@ fn scan_pec_stitches(data: &[u8]) -> (usize, usize, bool) {
     let mut stitches = 0usize;
     let mut changes = 0usize;
     let mut saw_end = false;
+    let mut pending = true;
     while i < data.len() {
         let b = data[i];
         if b == 0xFF {
@@ -243,7 +244,11 @@ fn scan_pec_stitches(data: &[u8]) -> (usize, usize, bool) {
         } else {
             i += 1;
         }
-        stitches += 1;
+        // A stitch is a (dx, dy) pair, so only every second value counts.
+        pending = !pending;
+        if !pending {
+            stitches += 1;
+        }
     }
     (stitches, changes, saw_end)
 }

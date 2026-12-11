@@ -68,3 +68,24 @@ fn sanitize_splits_long_jumps() {
         prev = (s.x, s.y);
     }
 }
+
+#[test]
+fn splits_the_first_step_from_the_machine_origin() {
+    let mut p = Pattern::new("head");
+    p.threads.push(Thread::new(0, 0, 0, "black"));
+    // Real designs start with a long jump away from the origin.
+    p.stitches.push(Stitch::jump(141, 871));
+    p.stitches.push(Stitch::stitch(141, 871));
+    p.stitches.push(Stitch::end(141, 871));
+    p.sanitize(12.1);
+
+    let mut prev = (0i32, 0i32);
+    for s in &p.stitches {
+        let step = (s.x - prev.0).abs().max((s.y - prev.1).abs());
+        assert!(
+            step <= 121,
+            "step of {step} tenths-of-mm is above the limit"
+        );
+        prev = (s.x, s.y);
+    }
+}
