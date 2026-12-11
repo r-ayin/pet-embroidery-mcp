@@ -57,6 +57,39 @@ generations work without deprecated imports.
 
 ---
 
+## Rust core (Hybrid PES)
+
+All binary container work lives in `rust/` and is built into the `pet-embroidery` CLI:
+
+| Crate | Responsibility |
+|---|---|
+| `pes-core` | Full non-truncated `#PES0001` writer (CEmbOne + CSewSeg), PEC encoder with 48x38 thumbnails, structural parser |
+| `hybrid` | Hybrid PES container: gzip SVG payload, CRC32, `ZZSVG001` footer, trailer and gap modes |
+| `audit` | Gate 1 (PES/PE-Design), Gate 2 (SVG editability), Gate 3 (payload), Gate 5 (adversarial) |
+| `cli` | `pet-embroidery` binary: info / pack / unpack / verify / audit / build / demo |
+
+~~~bash
+cd rust
+cargo build --release      # binary at rust/target/release/pet-embroidery
+cargo test --release       # 13 tests, no network
+~~~
+
+~~~bash
+pet-embroidery info design.pes
+pet-embroidery audit design.pes --hoop 130x180
+pet-embroidery pack --pes raw.pes --svg design.svg -o hybrid.pes --mode trailer
+pet-embroidery unpack hybrid.pes -o design.svg
+pet-embroidery verify hybrid.pes
+~~~
+
+The Python service calls this binary through `app/pipeline/hybrid_pes.py`
+(override the path with `PET_EMBROIDERY_BIN`). The ZigZag editor-side patch lives in
+`rust/zigzag-patch/` (150-250 lines, drop-in `src/formats/hybrid_pes.rs`).
+
+Gate 0 (which container mode the installed PE-Design tolerates) is a physical test on
+the user's machine. Both modes are implemented and covered by round-trip tests, so
+switching is a single flag.
+
 ### Default painterly prompt
 
 When <code>style_preset=painterly_thread_blocks</code> and <code>custom_prompt</code> is empty,

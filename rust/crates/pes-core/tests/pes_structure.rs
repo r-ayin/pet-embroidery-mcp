@@ -1,0 +1,70 @@
+use pes_core::{parse_pes, write_pes_v1, Command, Pattern, Stitch, Thread};
+
+fn sample() -> Pattern {
+    let mut p = Pattern::new("unit-test");
+    p.threads.push(Thread::new(0xE0, 0x8A, 0x3C, "orange"));
+    p.threads.push(Thread::new(0x1B, 0x1B, 0x1B, "black"));
+    p.stitches.push(Stitch::stitch(0, 0));
+    for i in 1..20 {
+        p.stitches.push(Stitch::stitch(i * 10, 0));
+    }
+    p.stitches.push(Stitch::color_change(190, 0));
+    p.stitches.push(Stitch::stitch(190, 0));
+    for i in 1..20 {
+        p.stitches.push(Stitch::stitch(190, i * 10));
+    }
+    p.stitches.push(Stitch::end(190, 190));
+    p
+}
+
+#[test]
+fn writes_full_non_truncated_pes_v1() {
+    let pattern = sample();
+    let bytes = write_pes_v1(&pattern);
+    assert_eq!(&bytes[0..8], b"#PES0001", "must lock the v1 signature");
+
+    let info = parse_pes(&bytes).expect("parser accepts our own output");
+    assert!(info.has_cemb_one, "CEmbOne block is required by PE-Design");
+    assert!(info.has_csew_seg, "CSewSeg block is required by PE-Design");
+    assert!(info.has_end_marker);
+    assert_eq!(info.pec_color_count, 2);
+    assert_eq!(info.pec_color_changes, 1);
+    assert_eq!(info.pec_width_mm, 19.0);
+    assert_eq!(info.pec_height_mm, 19.0);
+    assert!(info.pec_stitch_count >= 38);
+    assert!(info.pec_offset > 12 && info.pec_offset < bytes.len());
+}
+
+#[test]
+fn empty_pattern_still_writes_a_valid_container() {
+    let pattern = Pattern::new("empty");
+    let bytes = write_pes_v1(&pattern);
+    assert_eq!(&bytes[0..8], b"#PES0001");
+    let info = parse_pes(&bytes).expect("empty design parses");
+    assert_eq!(info.pec_stitch_count, 0);
+    assert!(info.has_end_marker);
+}
+
+#[test]
+fn sanitize_splits_long_jumps() {
+    let mut p = Pattern::new("jumps");
+    p.threads.push(Thread::new(0, 0, 0, "black"));
+    p.stitches.push(Stitch::stitch(0, 0));
+    p.stitches.push(Stitch::jump(1000, 0));
+    p.stitches.push(Stitch::stitch(1000, 0));
+    p.sanitize(12.1);
+    let jumps = p
+        .stitches
+        .iter()
+        .filter(|s| s.command == Command::Jump)
+        .count();
+    assert!(
+        jumps > 1,
+        "a 100 mm jump must be split into <= 12.1 mm steps"
+    );
+    let mut prev = (0, 0);
+    for s in p.stitches.iter().filter(|s| s.command == Command::Jump) {
+        assert!((s.x - prev.0).abs() <= 121);
+        prev = (s.x, s.y);
+    }
+}

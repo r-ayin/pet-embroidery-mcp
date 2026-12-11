@@ -1,4 +1,13 @@
 # syntax=docker/dockerfile:1.7
+
+# ---- Rust stage: builds the Hybrid PES core ---------------------------------
+FROM rust:1-slim AS rust-build
+WORKDIR /src
+COPY rust/Cargo.toml rust/rust-toolchain.toml ./
+COPY rust/crates ./crates
+RUN cargo build --release --bin pet-embroidery
+
+# ---- Python runtime ---------------------------------------------------------
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -20,6 +29,10 @@ COPY static ./static
 RUN pip install --upgrade pip \
     && pip install .
 
+# Hybrid PES binary from the Rust stage.
+COPY --from=rust-build /src/target/release/pet-embroidery /usr/local/bin/pet-embroidery
+RUN chmod 0755 /usr/local/bin/pet-embroidery
+
 RUN useradd --create-home --shell /bin/bash appuser \
     && mkdir -p /data/assets /data/projects /data/exports \
     && chown -R appuser:appuser /app /data
@@ -30,7 +43,8 @@ ENV DATA_DIR=/data \
     HOST=0.0.0.0 \
     PORT=8000 \
     PUBLIC_BASE_URL=http://127.0.0.1:8000 \
-    ALLOW_LOCAL_PATHS=false
+    ALLOW_LOCAL_PATHS=false \
+    PET_EMBROIDERY_BIN=/usr/local/bin/pet-embroidery
 
 EXPOSE 8000
 

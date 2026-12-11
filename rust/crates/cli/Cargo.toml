@@ -1,0 +1,16 @@
+[package]
+name = "pet-embroidery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pet-embroidery"
+path = "src/main.rs"
+
+[dependencies]
+pes-core = { workspace = true }
+hybrid = { workspace = true }
+audit = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
