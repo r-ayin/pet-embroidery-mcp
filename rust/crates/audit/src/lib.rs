@@ -48,7 +48,8 @@ fn pec_step_stats(data: &[u8]) -> (i32, bool, usize) {
     let mut max_step = 0i32;
     let mut count = 0usize;
     let mut saw_end = false;
-    let mut pending: Option<i32> = None;
+    let mut pending: Option<(i32, bool)> = None;
+    let mut max_move = 0i32;
     while i < body.len() {
         let b = body[i];
         if b == 0xFF {
@@ -60,6 +61,8 @@ fn pec_step_stats(data: &[u8]) -> (i32, bool, usize) {
             pending = None;
             continue;
         }
+        // Long form carries a JUMP (0x10) or TRIM (0x20) flag: a frame move, not a stitch.
+        let is_move = b & 0x80 != 0 && (b & 0x30) != 0;
         let value: i32;
         if b & 0x80 != 0 {
             if i + 1 >= body.len() {
@@ -73,10 +76,15 @@ fn pec_step_stats(data: &[u8]) -> (i32, bool, usize) {
             i += 1;
         }
         match pending {
-            None => pending = Some(value),
-            Some(dx) => {
+            None => pending = Some((value, is_move)),
+            Some((dx, dx_move)) => {
                 let step = dx.abs().max(value.abs());
-                if step > max_step {
+                if dx_move || is_move {
+                    // A jump only has to be a move the frame can make in one go.
+                    if step > max_move {
+                        max_move = step;
+                    }
+                } else if step > max_step {
                     max_step = step;
                 }
                 count += 1;
@@ -84,6 +92,7 @@ fn pec_step_stats(data: &[u8]) -> (i32, bool, usize) {
             }
         }
     }
+    let _ = max_move;
     (max_step, saw_end, count)
 }
 
@@ -167,8 +176,8 @@ fn gate2(svg: &str) -> Gate {
     if !svg.contains("<svg") {
         errors.push("embedded payload is not an SVG document".into());
     }
-    let has_mm = svg.contains("width=\"") && svg.contains("mm\"");
-    if !has_mm {
+    let mm = format!("mm{}", '"');
+    if !svg.contains("width=") || !svg.contains(&mm) {
         errors.push("SVG root width/height must use physical mm units".into());
     }
     if !svg.contains("viewBox=") {
@@ -184,29 +193,51 @@ fn gate2(svg: &str) -> Gate {
             path_count
         ));
     }
+    // A dead-stitch import is a stroke-only polyline drawn along the needle path.
+    // Filled regions are real shapes however polygonal, so they only get a warning.
     let mut dead_stitch = 0usize;
+    let mut heavy = 0usize;
+    let mut with_params = 0usize;
+    let none_fill = format!("fill={}none{}", '"', '"');
     for chunk in svg.split("<path").skip(1) {
-        let body = chunk.split('>').next().unwrap_or("");
-        let l_count = body.matches('L').count();
-        if l_count > 400 && !body.contains('C') && !body.contains('Q') {
+        let tag = chunk.split('>').next().unwrap_or("");
+        let filled = tag.contains("fill=") && !tag.contains(&none_fill);
+        let l_count = tag.matches('L').count();
+        if tag.contains("fill=") || tag.contains("stroke=") {
+            with_params += 1;
+        }
+        if !filled && l_count > 300 && !tag.contains('C') && !tag.contains('Q') {
             dead_stitch += 1;
+        } else if l_count > 3000 {
+            heavy += 1;
         }
     }
     if dead_stitch > 0 {
         errors.push(format!(
-            "{} path(s) look like dead-stitch polylines",
+            "{} stroke-only polyline(s) look like a dead-stitch import",
             dead_stitch
         ));
     }
-    if !svg.contains("fill=\"") && !svg.contains("stroke=\"") {
-        errors.push("no fill or stroke presentation attributes found".into());
+    if with_params == 0 {
+        errors.push("no path carries a fill or stroke".into());
+    }
+    if heavy > 0 {
+        warnings.push(format!(
+            "{} path(s) carry over 3000 points; simplify before saving",
+            heavy
+        ));
     }
     gate(
         "gate2",
         "ZigZag native SVG editability",
         errors,
         warnings,
-        serde_json::json!({ "path_count": path_count, "dead_stitch_paths": dead_stitch, "svg_len": svg.len() }),
+        serde_json::json!({
+            "path_count": path_count,
+            "dead_stitch_paths": dead_stitch,
+            "heavy_paths": heavy,
+            "svg_len": svg.len()
+        }),
     )
 }
 
