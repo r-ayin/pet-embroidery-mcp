@@ -24,4 +24,12 @@ python3 "$HERE/posterize.py" "$IMG" "$OUT/design-posterized.png" "$K"
 "$ZIGZAG" convert "$OUT/design-hybrid.pes" -o "$OUT/design-preview.png" --hoop "$HOOP"
 "$PET" unpack "$OUT/design-hybrid.pes" -o "$OUT/design-editable.svg"
 "$PET" audit "$OUT/design-hybrid.pes" --hoop "$HOOP"
+
+# Visual audit: numbers, not "looks fine to me". Fails the build on a palette that
+# lets a garment colour steal the face, on a silhouette that drifted, and on an
+# outline that the morphology fattened. Override the sample with FACE_BOX/SKIN_RGB.
+python3 "$HERE/visual_audit.py" "$IMG" "$OUT/design-preview.png" \
+  ${FACE_BOX:+--face-box "$FACE_BOX"} ${SKIN_RGB:+--skin "$SKIN_RGB"} \
+  || { echo "visual audit failed: fix the palette / filters before shipping"; exit 1; }
+
 echo "objects: $(grep -c '<path' "$OUT/design-editable.svg")"
