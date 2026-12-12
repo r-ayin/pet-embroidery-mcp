@@ -48,6 +48,18 @@ Every threshold here was set from a real failure, not a guess:
   cannot hold pupils or lips. Raise pixel resolution for detail, and accept that
   physical size sets what a face can carry.
 
+## PE-Design compatibility (measured on the installed app)
+
+`Embedit.exe` (PE-DESIGN NEXT 9.x, zh-CN) opens our `#PES0001` files, reads the
+design, and reports the right size and stitch count. The gzip SVG + `ZZSVG001`
+trailer is ignored by it, and even a corrupted trailer does not stop the design from
+loading — so `mode="trailer"` is the container layout to ship. Details, test method
+and open questions: [`docs/pe-design-compat.md`](../../docs/pe-design-compat.md).
+Re-verify on a new PE-Design build with `pe_probe.py`.
+
+Note while reading logs: PE-Design counts stitches without jumps and trims
+(16633 for a file whose PEC says 16955), so compare like with like.
+
 ## Not solved yet
 
 Eyes, lips and nose still come from the same nearest-colour pass as everything
