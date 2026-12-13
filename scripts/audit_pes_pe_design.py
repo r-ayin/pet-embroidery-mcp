@@ -44,8 +44,9 @@ def byte_gates(data: bytes) -> dict:
     hoop_code, _, obj_count = struct.unpack("<HHH", data[12:18])
     m.update({"header": magic, "pec_offset": pec_offset, "hoop_code": hoop_code, "object_count": obj_count})
 
-    if magic != "#PES0001":
-        errors.append(f"header must be #PES0001, got {magic!r}")
+    if magic not in ("#PES0001", "#PES0060", "#PES0090"):
+        errors.append(f"unexpected PES version header {magic!r}")
+    metrics_note = "v1 has no object/node tree; v6 and v9 carry one"
     if not (18 < pec_offset < len(data) - 532):
         return {"errors": errors + [f"pec_offset {pec_offset} out of range"], "warnings": [], "metrics": m}
 
@@ -54,7 +55,9 @@ def byte_gates(data: bytes) -> dict:
     m.update({"cembone": cem, "csewseg": csew})
     if cem == 0 or csew == 0:
         errors.append(f"truncated PES: CEmbOne={cem} CSewSeg={csew}")
-    elif obj_count != cem:
+    elif magic == "#PES0001" and obj_count != cem:
+        # The v1 header declares the object count at offset 16; v6/v9 use a different
+        # layout there, so the comparison only makes sense for v1.
         errors.append(f"header object_count={obj_count} but {cem} CEmbOne block(s)")
 
     pec = data[pec_offset:]
