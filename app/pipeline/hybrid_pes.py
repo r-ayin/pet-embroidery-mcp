@@ -148,11 +148,24 @@ def audit_report(pes_bytes: bytes, hoop_mm: tuple[float, float] = (130.0, 180.0)
         for gate in report.get("gates", [])
     ]
     structure = info(pes_bytes)
+    magic = str(structure.get("magic") or "")
+    version_num = structure.get("version")
+    if magic == "#PES0060" or version_num == 60:
+        ver_tag = "v6"
+    elif magic == "#PES0090" or version_num == 90:
+        ver_tag = "v9"
+    elif magic == "#PES0001" or version_num == 1:
+        ver_tag = "v1"
+    elif version_num:
+        ver_tag = f"v{version_num}"
+    else:
+        ver_tag = "v1"
+    embedded = has_payload(pes_bytes)
     return {
         "passed": bool(report.get("passed")),
         "gates": gates,
         "structure": structure,
-        "pes_format": "hybrid_v1" if has_payload(pes_bytes) else "pes_v1",
+        "pes_format": f"hybrid_{ver_tag}" if embedded else f"pes_{ver_tag}",
         "pe_design_compat": bool(structure.get("has_cemb_one") and structure.get("has_csew_seg")),
-        "zigzag_editable": has_payload(pes_bytes),
+        "zigzag_editable": embedded,
     }

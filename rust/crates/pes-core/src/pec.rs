@@ -30,7 +30,7 @@ pub fn pec_color_index(rgb: (u8, u8, u8)) -> u8 {
 }
 
 fn write_value(out: &mut Vec<u8>, value: i32, long: bool, flag: u16) {
-    if !long && value > -64 && value < 63 {
+    if !long && (-64..=63).contains(&value) {
         out.push((value & 0x7F) as u8);
     } else {
         let v = ((value & 0x0FFF) as u16) | 0x8000 | (flag << 8);
@@ -69,7 +69,7 @@ fn encode_stitches(pattern: &Pattern, out: &mut Vec<u8>) {
         match stitch.command {
             Command::Stitch => {
                 if jumping {
-                    if dx != 0 && dy != 0 {
+                    if dx != 0 || dy != 0 {
                         write_stitch(out, 0, 0);
                     }
                     jumping = false;
@@ -193,7 +193,7 @@ pub fn color_blocks(pattern: &Pattern) -> Vec<Vec<(i32, i32)>> {
 /// Encode the PEC section exactly as Brother machines expect it.
 pub fn encode_pec(pattern: &Pattern) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(8192);
-    let count = pattern.threads.len();
+    let count = pattern.threads.len().min(256);
 
     // ---- 512 byte header -------------------------------------------------
     out.extend_from_slice(b"LA:");
@@ -216,7 +216,7 @@ pub fn encode_pec(pattern: &Pattern) -> Vec<u8> {
     } else {
         out.extend_from_slice(&[0x20u8; 12]);
         out.push((count - 1) as u8);
-        for thread in &pattern.threads {
+        for thread in pattern.threads.iter().take(count) {
             out.push(pec_color_index(thread.rgb));
         }
         out.extend(std::iter::repeat_n(0x20u8, 463usize.saturating_sub(count)));
@@ -243,14 +243,20 @@ pub fn encode_pec(pattern: &Pattern) -> Vec<u8> {
 
     // ---- thumbnails ------------------------------------------------------
     let bounds = pattern.bounds().unwrap_or((0, 0, 1, 1));
+    let blocks = color_blocks(pattern);
     let mut overview = blank_thumbnail();
-    for block in color_blocks(pattern) {
-        draw_thumbnail(&mut overview, bounds, &block);
+    for block in &blocks {
+        draw_thumbnail(&mut overview, bounds, block);
     }
     out.extend_from_slice(&overview);
-    for block in color_blocks(pattern) {
+    // Emit one per-colour thumbnail matching the header colour count so PE-Design
+    // never sees truncated thumbnail bytes when a thread has zero stitches.
+    let thumb_count = if count > 0 { count } else { blocks.len() };
+    for idx in 0..thumb_count {
         let mut buf = blank_thumbnail();
-        draw_thumbnail(&mut buf, bounds, &block);
+        if let Some(block) = blocks.get(idx) {
+            draw_thumbnail(&mut buf, bounds, block);
+        }
         out.extend_from_slice(&buf);
     }
 

@@ -80,3 +80,21 @@ def test_converted_file_passes_the_pe_design_audit(tmp_path: Path) -> None:
     assert report["metrics"]["header"] == "#PES0060"
     assert report["metrics"]["stitch_blocks"] >= 1
     assert report["metrics"]["stitches"] > 0
+    assert "object_count" not in report["metrics"]
+
+
+def test_split_trailer_handles_corrupt_gzip_without_crashing() -> None:
+    bad_payload = b"not-a-valid-gzip-stream"
+    trailer = struct.pack("<II", len(bad_payload), zlib.crc32(bad_payload) & 0xFFFFFFFF) + b"ZZSVG001"
+    raw = b"#PES0001" + b"\x00" * 32 + bad_payload + trailer
+    bare, found = pes_v6.split_trailer(raw)
+    assert bare == raw
+    assert found == b""
+
+
+def test_audit_respects_max_blocks_threshold(tmp_path: Path) -> None:
+    src = make_v1(tmp_path)
+    dst = tmp_path / "out.pes"
+    pes_v6.convert(src, dst)
+    report = audit(dst, max_blocks=1)
+    assert any("above the 1 budget" in w for w in report["warnings"])

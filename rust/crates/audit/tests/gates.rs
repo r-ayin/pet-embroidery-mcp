@@ -55,3 +55,28 @@ fn oversized_design_fails_gate1() {
     let gate1 = report.gates.iter().find(|g| g.id == "gate1").unwrap();
     assert!(!gate1.passed);
 }
+
+#[test]
+fn v6_magic_emits_no_version_warning() {
+    let mut raw = write_pes_v1(&pattern());
+    raw[0..8].copy_from_slice(b"#PES0060");
+    let packed = pack(&raw, GOOD_SVG, Mode::Trailer).unwrap();
+    let report = audit(&packed, (130.0, 180.0));
+    let gate1 = report.gates.iter().find(|g| g.id == "gate1").unwrap();
+    assert!(gate1.passed, "{:?}", gate1.errors);
+    assert!(
+        gate1.warnings.is_empty(),
+        "unexpected v6 warnings: {:?}",
+        gate1.warnings
+    );
+}
+
+#[test]
+fn inkscape_css_style_svg_passes_gate2() {
+    let inkscape_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60mm\" height=\"60mm\" viewBox=\"0 0 60 60\"><g id=\"layer_1\"><path id=\"r1\" style=\"fill:#E08A3C;fill-rule:evenodd;stroke:none\" d=\"M 0,0 L 10,0 L 10,10 Z\"/></g></svg>";
+    let raw = write_pes_v1(&pattern());
+    let packed = pack(&raw, inkscape_svg, Mode::Trailer).unwrap();
+    let report = audit(&packed, (130.0, 180.0));
+    let gate2 = report.gates.iter().find(|g| g.id == "gate2").unwrap();
+    assert!(gate2.passed, "{:?}", gate2.errors);
+}

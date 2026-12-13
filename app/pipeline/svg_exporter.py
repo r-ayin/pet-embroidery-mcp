@@ -168,9 +168,10 @@ def export_editable_svg(
             st_start = int(reg.get("stitch_start", 0))
             st_end = int(reg.get("stitch_end", 0))
 
-            # Build visual style + Ink/Stitch native embroidery parameters.
+            # Build visual style + presentation attributes + Ink/Stitch native embroidery parameters.
             ink_attrs: list[str] = []
             if is_stroke_only or role in ("satin_border", "triple_run", "single_run", "fine_line"):
+                pres_attrs = f'fill="none" stroke="{t_hex}" stroke-width="{stroke_w:.2f}"'
                 style = (
                     f"fill:none;stroke:{t_hex};stroke-width:{stroke_w:.2f};"
                     f"stroke-linecap:round;stroke-linejoin:round"
@@ -189,6 +190,7 @@ def export_editable_svg(
                 else:
                     ink_attrs.append('inkstitch:running_stitch_length_mm="2.00"')
             else:
+                pres_attrs = f'fill="{t_hex}" fill-rule="evenodd" stroke="none"'
                 style = f"fill:{t_hex};fill-rule:evenodd;stroke:none"
                 if not enabled:
                     style += ";display:none"
@@ -203,7 +205,7 @@ def export_editable_svg(
             ink_str = " ".join(ink_attrs)
             lines.append(
                 f'    <path id="{rid}" inkscape:label="{rlabel}" '
-                f'style="{style}" d="{d_attr}" {ink_str} '
+                f'{pres_attrs} style="{style}" d="{d_attr}" {ink_str} '
                 f'data-region-id="{rid}" data-role="{html.escape(role)}" '
                 f'data-z-layer="{int(reg.get("z_layer", 1))}" '
                 f'data-area-mm2="{area_mm2:.2f}" data-stitch-count="{st_count}" '

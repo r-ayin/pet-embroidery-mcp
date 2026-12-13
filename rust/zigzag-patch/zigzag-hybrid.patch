@@ -113,7 +113,7 @@
 === new file src/formats/hybrid_pes.rs ===
 --- /dev/null	2026-12-09 10:13:11.867957413 +0800
 +++ src/formats/hybrid_pes.rs	2026-12-12 01:48:23.986764002 +0800
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,205 @@
 +//! Hybrid PES container support for the internal ZigZag fork.
 +//!
 +//! Drop this file into a ZigZag checkout as src/formats/hybrid_pes.rs, register it in
@@ -312,8 +312,10 @@
 +    fn corruption_is_reported() {
 +        let raw = fake_pes();
 +        let mut packed = embed_svg_into_pes(&raw, "<svg/>", HybridMode::Trailer).unwrap();
-+        let last = packed.len() - 1;
-+        packed[last] ^= 0xFF;
++        // Flip a byte inside the compressed payload (before the 16-byte footer)
++        // so the ZZSVG001 magic remains intact and the CRC32 check triggers.
++        let payload_byte = packed.len() - FOOTER_LEN - 1;
++        packed[payload_byte] ^= 0xFF;
 +        assert!(extract_embedded_svg(&packed).unwrap().is_err());
 +    }
 +}

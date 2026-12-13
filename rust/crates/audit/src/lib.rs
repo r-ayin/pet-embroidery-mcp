@@ -1,4 +1,10 @@
 //! Gate 1..Gate 5 audits for Hybrid PES deliverables.
+//!
+//! Gate 1: PES / PE-Design binary compliance
+//! Gate 2: ZigZag / Inkscape native SVG editability
+//! Gate 3: Hybrid PES container packaging and CRC consistency
+//! (Gate 4 is the rendered visual audit in tools/hybrid-pipeline/visual_audit.py)
+//! Gate 5: Adversarial boundary and fault tolerance
 
 use pes_core::pec::PEC_HEADER_LEN;
 use pes_core::{parse_pes, Command, Pattern};
@@ -161,9 +167,9 @@ fn gate1(data: &[u8], hoop_mm: (f64, f64)) -> Gate {
             info.pec_width_mm, info.pec_height_mm, hoop_mm.0, hoop_mm.1
         ));
     }
-    if !matches!(info.version, 1 | 6 | 9) {
+    if !matches!(info.version, 1 | 60 | 90) {
         warnings.push(format!(
-            "PES version {} detected; only 1, 6 and 9 were verified against PE-DESIGN NEXT",
+            "PES version {} detected; only #PES0001 (1), #PES0060 (60) and #PES0090 (90) were verified against PE-DESIGN NEXT",
             info.version
         ));
     }
@@ -201,15 +207,29 @@ fn gate2(svg: &str) -> Gate {
     }
     // A dead-stitch import is a stroke-only polyline drawn along the needle path.
     // Filled regions are real shapes however polygonal, so they only get a warning.
+    // Support both SVG presentation attributes (fill="...") and CSS inline styles (style="fill:...").
     let mut dead_stitch = 0usize;
     let mut heavy = 0usize;
     let mut with_params = 0usize;
-    let none_fill = format!("fill={}none{}", '"', '"');
+    let none_fill_attr = format!("fill={}none{}", '"', '"');
+    let none_stroke_attr = format!("stroke={}none{}", '"', '"');
     for chunk in svg.split("<path").skip(1) {
         let tag = chunk.split('>').next().unwrap_or("");
-        let filled = tag.contains("fill=") && !tag.contains(&none_fill);
+        let has_fill_attr = tag.contains("fill=") && !tag.contains(&none_fill_attr);
+        let has_fill_css =
+            tag.contains("fill:") && !tag.contains("fill:none") && !tag.contains("fill: none");
+        let filled = has_fill_attr || has_fill_css;
+        let has_stroke_attr = tag.contains("stroke=") && !tag.contains(&none_stroke_attr);
+        let has_stroke_css = tag.contains("stroke:")
+            && !tag.contains("stroke:none")
+            && !tag.contains("stroke: none");
         let l_count = tag.matches('L').count();
-        if tag.contains("fill=") || tag.contains("stroke=") {
+        if filled
+            || has_stroke_attr
+            || has_stroke_css
+            || tag.contains("fill=")
+            || tag.contains("stroke=")
+        {
             with_params += 1;
         }
         if !filled && l_count > 300 && !tag.contains('C') && !tag.contains('Q') {

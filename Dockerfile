@@ -3,9 +3,9 @@
 # ---- Rust stage: builds the Hybrid PES core ---------------------------------
 FROM rust:1-slim AS rust-build
 WORKDIR /src
-COPY rust/Cargo.toml rust/rust-toolchain.toml ./
+COPY rust/Cargo.toml rust/Cargo.lock rust/rust-toolchain.toml ./
 COPY rust/crates ./crates
-RUN cargo build --release --bin pet-embroidery
+RUN cargo build --release --locked --bin pet-embroidery
 
 # ---- Python runtime ---------------------------------------------------------
 FROM python:3.11-slim

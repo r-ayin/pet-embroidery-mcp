@@ -65,7 +65,7 @@ All binary container work lives in `rust/` and is built into the `pet-embroidery
 |---|---|
 | `pes-core` | Full non-truncated `#PES0001` writer (CEmbOne + CSewSeg), PEC encoder with 48x38 thumbnails, structural parser |
 | `hybrid` | Hybrid PES container: gzip SVG payload, CRC32, `ZZSVG001` footer, trailer and gap modes |
-| `audit` | Gate 1 (PES/PE-Design), Gate 2 (SVG editability), Gate 3 (payload), Gate 5 (adversarial) |
+| `audit` | Gate 1 (PES/PE-Design), Gate 2 (SVG editability), Gate 3 (payload), Gate 5 (adversarial); Gate 4 is the visual audit in `tools/hybrid-pipeline/visual_audit.py` |
 | `cli` | `pet-embroidery` binary: info / pack / unpack / verify / audit / build / demo |
 
 ~~~bash
@@ -216,6 +216,8 @@ not image keys. Never put keys in chat, source files, issues or commits; use the
 | <code>PUBLIC_BASE_URL</code> | <code>http://127.0.0.1:8000</code> | Absolute URLs returned to ChatGPT / MCP clients |
 | <code>HOST</code> / <code>PORT</code> | <code>0.0.0.0</code> / <code>8000</code> | HTTP bind |
 | <code>API_AUTH_TOKEN</code> | empty | Bearer token for <code>/api/v1/*</code> and <code>/mcp</code>; empty = open local dev |
+| <code>PROTECT_FILES</code> | <code>false</code> | Also require bearer auth on <code>/files/*</code> (API/proxy mode; browser <code>&lt;img&gt;</code> tags on <code>/studio</code> cannot attach bearer headers) |
+| <code>PET_EMBROIDERY_BIN</code> | auto-detected | Path to the compiled Rust <code>pet-embroidery</code> Hybrid PES CLI |
 | <code>UPLOAD_TOKEN_SECRET</code> | falls back to API token | HMAC secret for signed studio upload links |
 | <code>UPLOAD_TOKEN_TTL_S</code> | <code>3600</code> | Upload link lifetime |
 | <code>MAX_UPLOAD_MB</code> | <code>25</code> | Upload and remote download cap |

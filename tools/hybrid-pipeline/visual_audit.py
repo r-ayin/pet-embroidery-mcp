@@ -48,13 +48,19 @@ def subject(im: Image.Image, inset: tuple[int, int, int, int] | None) -> tuple[I
     else:                         # the artwork sits on white
         m = a.min(axis=2) < 245
     ys, xs = np.nonzero(m)
+    if xs.size == 0 or ys.size == 0:
+        raise ValueError("no foreground subject pixels found in image")
     box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
     return im.crop(box), m[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
 
 
 def audit(orig_path: str, prev_path: str, inset, face_box, skin_rgb, tol) -> int:
-    o, mo = subject(Image.open(orig_path), None)
-    p, _ = subject(Image.open(prev_path), inset)
+    try:
+        o, mo = subject(Image.open(orig_path), None)
+        p, _ = subject(Image.open(prev_path), inset)
+    except ValueError as exc:
+        print(f"FAIL\n  - {exc}")
+        return 1
     problems: list[str] = []
 
     aspect_o = o.width / o.height
@@ -76,7 +82,8 @@ def audit(orig_path: str, prev_path: str, inset, face_box, skin_rgb, tol) -> int
     mo_c[: o.height] = mo
     mp_c = np.asarray(cp).astype(np.int16).min(axis=2) < 250
 
-    iou = np.logical_and(mo_c, mp_c).sum() / np.logical_or(mo_c, mp_c).sum()
+    union = int(np.logical_or(mo_c, mp_c).sum())
+    iou = float(np.logical_and(mo_c, mp_c).sum()) / union if union > 0 else 0.0
     print(f"silhouette   IoU {iou:.3f}")
     if iou < MIN_IOU:
         problems.append(f"silhouette IoU {iou:.3f} < {MIN_IOU}")
@@ -124,7 +131,11 @@ def main() -> int:
     ap.add_argument("original")
     ap.add_argument("preview")
     ap.add_argument("--inset", default="140,95,1060,1550", help="hoop frame inset inside the preview")
-    ap.add_argument("--face-box", default="0.42,0.33,0.62,0.50", help="normalised x0,y0,x1,y1 or empty")
+    ap.add_argument(
+        "--face-box",
+        default="",
+        help="normalised x0,y0,x1,y1 for portrait skin check (empty disables face check)",
+    )
     ap.add_argument("--skin", default="208,166,96", help="expected skin thread RGB")
     ap.add_argument("--tol", type=int, default=28)
     args = ap.parse_args()

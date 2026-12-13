@@ -15,6 +15,7 @@ Exit code 1 on a hard failure, 0 otherwise.
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import struct
@@ -31,7 +32,20 @@ BROTHER_MAX_MM = 8.1          # observed maximum in Brother's own samples
 MAX_BLOCKS = 180              # leaves room below the PEC ceiling of 256
 
 
-def byte_gates(data: bytes) -> dict:
+def _parse_hoop(spec: str | None) -> tuple[float, float] | None:
+    if not spec:
+        return None
+    parts = spec.lower().split("x")
+    if len(parts) != 2:
+        raise ValueError(f"invalid hoop specification {spec!r}; expected WxH (e.g. 130x180)")
+    return float(parts[0]), float(parts[1])
+
+
+def byte_gates(
+    data: bytes,
+    max_blocks: int = MAX_BLOCKS,
+    hoop_override: tuple[float, float] | None = None,
+) -> dict:
     errors: list[str] = []
     warnings: list[str] = []
     m: dict = {"file_size": len(data)}
@@ -41,12 +55,17 @@ def byte_gates(data: bytes) -> dict:
 
     magic = data[:8].decode("ascii", errors="replace")
     pec_offset = struct.unpack("<I", data[8:12])[0]
-    hoop_code, _, obj_count = struct.unpack("<HHH", data[12:18])
-    m.update({"header": magic, "pec_offset": pec_offset, "hoop_code": hoop_code, "object_count": obj_count})
+    m.update({"header": magic, "pec_offset": pec_offset})
+    if magic == "#PES0001":
+        hoop_code, _, obj_count = struct.unpack("<HHH", data[12:18])
+        m.update({"hoop_code": hoop_code, "object_count": obj_count})
+    else:
+        hoop_code = struct.unpack("<H", data[12:14])[0]
+        obj_count = None
+        m["hoop_code"] = hoop_code
 
     if magic not in ("#PES0001", "#PES0060", "#PES0090"):
         errors.append(f"unexpected PES version header {magic!r}")
-    metrics_note = "v1 has no object/node tree; v6 and v9 carry one"
     if not (18 < pec_offset < len(data) - 532):
         return {"errors": errors + [f"pec_offset {pec_offset} out of range"], "warnings": [], "metrics": m}
 
@@ -55,7 +74,7 @@ def byte_gates(data: bytes) -> dict:
     m.update({"cembone": cem, "csewseg": csew})
     if cem == 0 or csew == 0:
         errors.append(f"truncated PES: CEmbOne={cem} CSewSeg={csew}")
-    elif magic == "#PES0001" and obj_count != cem:
+    elif magic == "#PES0001" and obj_count is not None and obj_count != cem:
         # The v1 header declares the object count at offset 16; v6/v9 use a different
         # layout there, so the comparison only makes sense for v1.
         errors.append(f"header object_count={obj_count} but {cem} CEmbOne block(s)")
@@ -71,8 +90,8 @@ def byte_gates(data: bytes) -> dict:
     m.update({"colour_blocks": colour_count, "brother_indices": colours})
     if colour_count > 256:
         errors.append(f"{colour_count} colour blocks exceeds the PEC limit of 256")
-    elif colour_count > MAX_BLOCKS:
-        warnings.append(f"{colour_count} blocks above the {MAX_BLOCKS} budget")
+    elif colour_count > max_blocks:
+        warnings.append(f"{colour_count} blocks above the {max_blocks} budget")
     bad = [c for c in colours if not (1 <= c <= 64)]
     if bad:
         errors.append(f"colour indices outside the Brother 1..64 table: {bad}")
@@ -82,7 +101,12 @@ def byte_gates(data: bytes) -> dict:
     height_mm = struct.unpack("<H", pec[522:524])[0] / 10.0
     m.update({"width_mm": width_mm, "height_mm": height_mm})
 
-    hoop = (100.0, 100.0) if hoop_code == 0 else (130.0, 180.0)
+    if hoop_override is not None:
+        hoop = hoop_override
+    elif magic == "#PES0001" and hoop_code == 0:
+        hoop = (100.0, 100.0)
+    else:
+        hoop = (130.0, 180.0)
     if width_mm > hoop[0] + 0.5 or height_mm > hoop[1] + 0.5:
         errors.append(f"design {width_mm}x{height_mm} mm exceeds hoop {hoop[0]}x{hoop[1]} mm")
 
@@ -146,9 +170,13 @@ def stitch_gates(path: Path) -> dict:
     return {"errors": errors, "warnings": warnings, "metrics": metrics}
 
 
-def audit(path: Path, max_blocks: int = MAX_BLOCKS) -> dict:
+def audit(
+    path: Path,
+    max_blocks: int = MAX_BLOCKS,
+    hoop_override: tuple[float, float] | None = None,
+) -> dict:
     data = path.read_bytes()
-    b = byte_gates(data)
+    b = byte_gates(data, max_blocks=max_blocks, hoop_override=hoop_override)
     s = stitch_gates(path)
     errors = b["errors"] + s["errors"]
     warnings = b["warnings"] + s["warnings"]
@@ -161,9 +189,13 @@ def audit(path: Path, max_blocks: int = MAX_BLOCKS) -> dict:
     return {"passed": not errors, "errors": errors, "warnings": warnings, "metrics": metrics}
 
 
-def main() -> int:
-    path = Path(sys.argv[1])
-    report = audit(path)
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="PE-Design oriented audit of a .pes file")
+    ap.add_argument("path", type=Path, help="Path to the .pes file")
+    ap.add_argument("--max-blocks", type=int, default=MAX_BLOCKS, help="Warn if colour blocks exceed this budget")
+    ap.add_argument("--hoop", default=None, help="Optional hoop size override WxH in mm (e.g. 130x180)")
+    args = ap.parse_args(argv)
+    report = audit(args.path, max_blocks=args.max_blocks, hoop_override=_parse_hoop(args.hoop))
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["passed"] else 1
 

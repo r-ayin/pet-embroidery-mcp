@@ -50,6 +50,7 @@ import pyembroidery as pe
 from PIL import Image, ImageDraw
 
 from app.models import LinterMetrics, LinterReport, LinterWarning, ProjectConfig, RegionOverride
+from app.pipeline import hybrid_pes
 from app.pipeline.palettes import rgb_to_lab
 from app.pipeline.pes_writer import (
     RegionStitchBlock,
@@ -2593,9 +2594,15 @@ def write_worksheet(
     files_html = "".join(f"<li>{html.escape(name)}</li>" for name in file_names)
     engine_name = str(stats.get("engine", "unknown"))
     pes_ver = metrics.pes_version or "PES/PEC"
+    hybrid_note = (
+        "文件尾部已内嵌 ZZSVG001（gzip + CRC32）可编辑矢量载荷，支持 Hybrid PES 单文件回溯编辑；"
+        if stats.get("hybrid_pes")
+        else ""
+    )
     compat_note = (
         f"格式与可编辑性标注：本文件由 {engine_name} 生成，封装为 {pes_ver}（含扩展 RGB 线色表、"
-        f"{metrics.pes_sections} 个分区域 CSewSeg 针迹段及 PEC 机台执行段），可直接拷贝至 Brother / Babylock 机台绣制；"
+        f"{metrics.pes_sections} 个分区域 CSewSeg 针迹段及 PEC 机台执行段），可直接拷贝至 Brother / Babylock 机台或 PE-DESIGN NEXT 打开；"
+        f"{hybrid_note}"
         "同步配套输出分层矢量工程文件 design_editable.svg（原生兼容 Inkscape + Ink/Stitch / Illustrator / Wilcom）及结构化区域清单 regions.json，支持逐色逐块二次精修。"
     )
 
@@ -2698,6 +2705,7 @@ def digitize(
     editable_svg_path: Path | None = None
     regions_json_path: Path | None = None
     regions_catalog: list[dict[str, Any]] = []
+    hybrid_embedded = False
 
     if engine == "zigzag" and adapter.available and not digit_config.region_overrides:
         for fmt in requested_formats:
@@ -2740,8 +2748,22 @@ def digitize(
             output_path=output_dir / "design_editable.svg",
             title=f"Pet Embroidery {project_id} {revision_id}".strip(),
         )
+        # Embed editable SVG into design.pes as a ZZSVG001 trailer when the Rust helper is available.
+        if "pes" in stitch_paths and editable_svg_path.exists() and hybrid_pes.is_available():
+            try:
+                packed_pes = hybrid_pes.pack(
+                    stitch_paths["pes"].read_bytes(),
+                    editable_svg_path.read_text(encoding="utf-8"),
+                    mode="trailer",
+                )
+                stitch_paths["pes"].write_bytes(packed_pes)
+                hybrid_embedded = True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("stage3: hybrid PES packing skipped (%s)", exc)
         # Export structured region catalog JSON for API/MCP/Studio region_overrides editing.
         pes_struct = inspect_pes_v6_structure(stitch_paths["pes"]) if "pes" in stitch_paths else {}
+        if pes_struct:
+            pes_struct["hybrid_svg_embedded"] = hybrid_embedded
         regions_payload = {
             "project_id": project_id,
             "revision_id": revision_id,
@@ -2790,6 +2812,9 @@ def digitize(
         stats["editable_svg"] = editable_svg_path.name
     if regions_json_path and regions_json_path.exists():
         stats["regions_json"] = regions_json_path.name
+    stats["hybrid_pes"] = hybrid_embedded
+    if hybrid_embedded:
+        stats["hybrid_mode"] = "trailer"
 
     if config.auto_fit and abs(digit_config.width_mm - config.width_mm) > 0.1:
         linter.warnings.insert(

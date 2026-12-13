@@ -18,6 +18,7 @@ from __future__ import annotations
 import gzip
 import struct
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -45,7 +46,11 @@ def split_trailer(data: bytes) -> tuple[bytes, bytes]:
     payload = data[begin:start]
     if (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
         return data, b""
-    if gzip.decompress(payload)[:5] != b"<?xml"[:5] and not gzip.decompress(payload).lstrip().startswith(b"<"):
+    try:
+        unpacked = gzip.decompress(payload)
+    except (OSError, EOFError, zlib.error):
+        return data, b""
+    if not unpacked.lstrip().startswith(b"<"):
         return data, b""
     return data[:begin], bytes(data[begin:])
 
@@ -54,8 +59,17 @@ def convert(src: Path, dst: Path, drop_svg: bool = False) -> dict:
     raw = src.read_bytes()
     bare, trailer = (raw, b"") if drop_svg else split_trailer(raw)
 
-    pattern = pe.read(str(src))
-    pattern.name = dst.stem.upper()[:8]
+    if trailer:
+        with tempfile.NamedTemporaryFile(suffix=".pes", delete=False) as tmp:
+            tmp.write(bare)
+            tmp_path = Path(tmp.name)
+        try:
+            pattern = pe.read(str(tmp_path))
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    else:
+        pattern = pe.read(str(src))
+    pattern.metadata("name", dst.stem.upper()[:8])
     pe.write(pattern, str(dst), settings={"version": 6, "truncated": False})
 
     data = dst.read_bytes()

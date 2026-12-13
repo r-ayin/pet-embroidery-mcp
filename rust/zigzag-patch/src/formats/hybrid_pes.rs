@@ -196,8 +196,10 @@ mod tests {
     fn corruption_is_reported() {
         let raw = fake_pes();
         let mut packed = embed_svg_into_pes(&raw, "<svg/>", HybridMode::Trailer).unwrap();
-        let last = packed.len() - 1;
-        packed[last] ^= 0xFF;
+        // Flip a byte inside the compressed payload (before the 16-byte footer)
+        // so the ZZSVG001 magic remains intact and the CRC32 check triggers.
+        let payload_byte = packed.len() - FOOTER_LEN - 1;
+        packed[payload_byte] ^= 0xFF;
         assert!(extract_embedded_svg(&packed).unwrap().is_err());
     }
 }

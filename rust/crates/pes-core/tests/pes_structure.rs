@@ -89,3 +89,37 @@ fn splits_the_first_step_from_the_machine_origin() {
         prev = (s.x, s.y);
     }
 }
+
+#[test]
+fn thumbnails_match_thread_count_even_with_unused_thread() {
+    let mut p = Pattern::new("unused");
+    p.threads.push(Thread::new(0xE0, 0x8A, 0x3C, "orange"));
+    p.threads
+        .push(Thread::new(0x1B, 0x1B, 0x1B, "unused-black"));
+    p.stitches.push(Stitch::stitch(0, 0));
+    p.stitches.push(Stitch::stitch(50, 0));
+    p.stitches.push(Stitch::end(50, 0));
+    let bytes = write_pes_v1(&p);
+    let info = parse_pes(&bytes).expect("parses cleanly");
+    assert_eq!(info.pec_color_count, 2);
+    // Overview + 2 per-colour thumbnails = 3 * 228 = 684 bytes.
+    assert!(
+        info.thumbnail_bytes >= (1 + info.pec_color_count) * 228,
+        "thumbnail_bytes={} < {}",
+        info.thumbnail_bytes,
+        (1 + info.pec_color_count) * 228
+    );
+}
+
+#[test]
+fn axis_aligned_stitch_after_jump_emits_anchor_stitch() {
+    let mut p = Pattern::new("axis");
+    p.threads.push(Thread::new(0, 0, 0, "black"));
+    p.stitches.push(Stitch::jump(40, 0));
+    p.stitches.push(Stitch::stitch(80, 0));
+    p.stitches.push(Stitch::end(80, 0));
+    let bytes = write_pes_v1(&p);
+    let info = parse_pes(&bytes).expect("parses cleanly");
+    // 1 jump + 1 (0,0) anchor stitch + 1 stitch(40,0) = 3 PEC pairs.
+    assert_eq!(info.pec_stitch_count, 3);
+}

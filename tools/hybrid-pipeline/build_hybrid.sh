@@ -59,11 +59,11 @@ fi
 # mode turns it into a hard gate (STRICT_VISUAL=1).
 if [ "${STRICT_VISUAL:-0}" = "1" ]; then
   "$PY" "$HERE/visual_audit.py" "$IMG" "$OUT/design-preview.png" \
-    ${FACE_BOX:+--face-box "$FACE_BOX"} ${SKIN_RGB:+--skin "$SKIN_RGB"} \
+    --face-box "${FACE_BOX:-}" ${SKIN_RGB:+--skin "$SKIN_RGB"} \
     || { echo "visual audit failed: fix the palette / filters before shipping"; exit 1; }
 else
   "$PY" "$HERE/visual_audit.py" "$IMG" "$OUT/design-preview.png" \
-    ${FACE_BOX:+--face-box "$FACE_BOX"} ${SKIN_RGB:+--skin "$SKIN_RGB"} \
+    --face-box "${FACE_BOX:-}" ${SKIN_RGB:+--skin "$SKIN_RGB"} \
     || echo "visual audit reported issues (non-strict; set STRICT_VISUAL=1 to gate)"
 fi
 
