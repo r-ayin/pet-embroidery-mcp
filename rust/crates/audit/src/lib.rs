@@ -111,11 +111,17 @@ fn gate1(data: &[u8], hoop_mm: (f64, f64)) -> Gate {
             )
         }
     };
-    if info.magic != "#PES0001" {
+    // v1 and v6 are both fully readable by PE-DESIGN NEXT. v6 is the shipping
+    // format because only a v6 object enables the stitch-level editing commands
+    // (split / divide by colour / convert to block); v1 stays accepted so older
+    // files and third-party writers keep passing.
+    if !matches!(info.magic.as_str(), "#PES0001" | "#PES0060" | "#PES0090") {
         errors.push(format!(
-            "header must be #PES0001 for maximum PE-Design compatibility, got {}",
+            "unexpected PES header {} (expected #PES0001, #PES0060 or #PES0090)",
             info.magic
         ));
+    } else if info.magic == "#PES0001" {
+        warnings.push("v1 header: PE-Design opens it but keeps stitch editing disabled".into());
     }
     if info.pec_offset <= 12 || info.pec_offset >= data.len() {
         errors.push(format!(
@@ -155,9 +161,9 @@ fn gate1(data: &[u8], hoop_mm: (f64, f64)) -> Gate {
             info.pec_width_mm, info.pec_height_mm, hoop_mm.0, hoop_mm.1
         ));
     }
-    if info.version != 1 {
+    if !matches!(info.version, 1 | 6 | 9) {
         warnings.push(format!(
-            "PES version {} detected; v1 is the compatibility baseline",
+            "PES version {} detected; only 1, 6 and 9 were verified against PE-DESIGN NEXT",
             info.version
         ));
     }

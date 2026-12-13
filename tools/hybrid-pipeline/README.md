@@ -14,6 +14,7 @@ python3 posterize.py input.png out/posterized.png 6 0.0004
 |---|---|---|
 | posterise | `posterize.py` | flat colours, no specks, one shape per colour |
 | trace + compile | `zigzag convert --embed-svg --objects` | full `#PES0001` + editable SVG inside it |
+| v6 re-encode | `pes_v6.py` | `#PES0060` object, the version PE-DESIGN enables stitch editing for |
 | structural gates | `pet-embroidery audit` | PE-Design blocks, payload CRC, boundaries |
 | **visual audit** | `visual_audit.py` | geometry, silhouette, structure, outline weight, face colour |
 
@@ -47,6 +48,15 @@ Every threshold here was set from a real failure, not a guess:
 - **detail floor** — a 60 mm wide design leaves ~3 mm per eye; the tracer then
   cannot hold pupils or lips. Raise pixel resolution for detail, and accept that
   physical size sets what a face can carry.
+
+## Why the deliverable is PES v6
+
+PE-DESIGN NEXT greys out its stitch-level commands (split / divide by colour /
+convert to block) for a **v1** file, and enables them once the design is a **v6**
+object. Measured 2026-12-13 on PE-DESIGN NEXT 9.13: the same stitches sent as
+`#PES0001` stayed locked, as `#PES0060` they edit normally. `build_hybrid.sh`
+therefore converts the engine's v1 output with `pes_v6.py` by default
+(`PES_VERSION=1` keeps the raw v1 file) and both audits run on the v6 result.
 
 ## PE-Design compatibility (measured on the installed app)
 
