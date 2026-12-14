@@ -136,11 +136,20 @@ fn gate1(data: &[u8], hoop_mm: (f64, f64)) -> Gate {
             data.len()
         ));
     }
-    if !info.has_cemb_one {
-        errors.push("missing CEmbOne block (truncated PES will fail in Brother PE-Design)".into());
-    }
-    if !info.has_csew_seg {
-        errors.push("missing CSewSeg block (truncated PES will fail in Brother PE-Design)".into());
+    // #PES0090 (PES v9) 的原生对象容器允许没有 CEmbOne/CSewSeg：
+    // 官方 PE-DESIGN NEXT 42 个 v9 样本里 24 个没有这对记录，旧闸门会把它们全判 FAIL。
+    // 但 CSewSeg 必须与 CEmbOne 成对（官方 35/35 含 CSewSeg 的文件都紧跟 CEmbOne）。
+    if info.magic != "#PES0090" {
+        if !info.has_cemb_one {
+            errors.push("missing CEmbOne block (truncated PES will fail in Brother PE-Design)".into());
+        }
+        if !info.has_csew_seg {
+            errors.push("missing CSewSeg block (truncated PES will fail in Brother PE-Design)".into());
+        }
+    } else if info.has_csew_seg && !info.has_cemb_one {
+        errors.push(
+            "CSewSeg present without CEmbOne (v9 stitch container must be paired)".into(),
+        );
     }
     if info.pec_color_count == 0 || info.pec_color_count > 64 {
         errors.push(format!(
