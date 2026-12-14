@@ -428,12 +428,17 @@ def thin(points, max_points):
 
 # ---------------------------------------------------------------- element
 def build_element(first, meta, pts, color_id, density, angle, offset,
-                  place, close_point, cls, point_flag=None):
+                  place, close_point, cls, point_flag=None, stroke=False):
     if first:
         head = struct.pack('<HHH', NEW_TAG, 0, len(cls)) + cls.encode('ascii')
     else:
         head = struct.pack('<H', REF_TAG)
     body = bytearray(meta['attr'])
+    if stroke:
+        # 线迹分区：关填充、开轮廓（+0x02A=1, +0x02C=0），实测同一样本改成这对值后
+        # PE-DESIGN 从榻榻米填充切到沿线跑针，针数由 11,912 变为 13,443。
+        struct.pack_into('<H', body, 0x02A, 1)
+        struct.pack_into('<H', body, 0x02C, 0)
     ox, oy = (offset if place == 'affine' else (0, 0))
     xs = [x + ox for x, y in pts]
     ys = [y + oy for x, y in pts]
@@ -585,6 +590,13 @@ def main(argv=None):
                     help='多子路径区域拆成多个元素（默认自动过滤内洞环，只保留外轮廓）')
     ap.add_argument('--keep-holes', action='store_true',
                     help='配合 --split-subpaths 使用：保留内洞子路径不剔除')
+    ap.add_argument('--include-strokes', dest='include_strokes', action='store_true', default=True,
+                    help='把 fine_line/narrow_satin/satin_border 也写成对象（默认开，全量可编辑）')
+    ap.add_argument('--no-strokes', dest='include_strokes', action='store_false')
+    ap.add_argument('--stroke-mode', default='fill', choices=('fill', 'outline', 'centerline'),
+                    help='线迹分区写成实心填充（fill，默认）还是轮廓跑针（outline）')
+    ap.add_argument('--stroke-density-scale', type=float, default=1.6,
+                    help='线迹分区密度倍数（缺省 1.6，让窄条更接近缎面观感）')
     ap.add_argument('--point-flag', type=int, default=None,
                     help='覆盖点组 flag（缺省沿用模板首点 flag）')
     ap.add_argument('--report', default=None, help='写出逐区域 JSON 报告')
@@ -593,7 +605,8 @@ def main(argv=None):
 
     meta = load_template(a.template, a.template_fill_class, a.template_elem)
     regions = rg.load_regions(a.svg, a.regions)
-    fills = [r for r in regions if r.is_fill]
+    # 全量可编辑：填充与线迹分区都写成对象；--no-strokes 可退回只写填充。
+    fills = [r for r in regions if r.is_fill or a.include_strokes]
     if a.limit:
         fills = fills[:a.limit]
     if not fills:
@@ -657,12 +670,22 @@ def main(argv=None):
         density = int(round(10.0 / r.density_mm)) if r.density_mm > 0 else 45
         angle = int(round(r.angle_deg)) % 360
         cid = cid_of[r.thread_hex.upper()]
+        is_stroke = not r.is_fill
+        outline = is_stroke and a.stroke_mode == 'outline'
+        if is_stroke and a.stroke_mode == 'centerline':
+            # 细条带的两条边交替出现，隔点取样近似中心线；按开放折线跑针。
+            pts = pts[::2] if len(pts) >= 6 else pts
+            outline = True
+        if is_stroke and not outline:
+            density = max(1, int(round(density * a.stroke_density_scale)))
         el, box = build_element(i == 0, meta, pts, cid, density, angle,
-                                (tx, ty), a.place, a.close_point,
-                                a.template_fill_class, point_flag=a.point_flag)
+                                (tx, ty), a.place,
+                                a.close_point or outline,
+                                a.template_fill_class, point_flag=a.point_flag,
+                                stroke=outline)
         out += el
         # 体长公式自洽（体 = 0x142 + 2 + 14n）
-        npts = len(pts) + (1 if a.close_point else 0)
+        npts = len(pts) + (1 if (a.close_point or outline) else 0)
         want = 0x144 + GROUP_LEN * npts   # 0x142 头 + u16 n
         got = len(el) - (6 + len(a.template_fill_class) if i == 0 else 2)
         if got != want:
