@@ -25,6 +25,7 @@ RUN apt-get update \
 COPY pyproject.toml README.md ./
 COPY app ./app
 COPY static ./static
+COPY tools/pes-objects ./tools/pes-objects
 
 RUN pip install --upgrade pip \
     && pip install .

@@ -72,7 +72,28 @@ def byte_gates(
     pes = data[12:pec_offset]
     cem, csew = pes.count(b"CEmbOne"), pes.count(b"CSewSeg")
     m.update({"cembone": cem, "csewseg": csew})
-    if cem == 0 or csew == 0:
+    if magic == "#PES0090":
+        # Native #PES0090 object containers (e.g. CEmbLine/CEmbCirc/CEmbRect) legitimately
+        # omit CEmbOne/CSewSeg (verified on 24/42 official PE-DESIGN NEXT samples),
+        # but CSewSeg must still be paired with CEmbOne when present.
+        v9_obj_tags = sum(
+            pes.count(tag)
+            for tag in (
+                b"CEmbLine",
+                b"CEmbCirc",
+                b"CEmbRect",
+                b"CEmbSpecialShape",
+                b"CEmbPunch",
+                b"CEmbBezier",
+                b"CSewFigSeg",
+            )
+        )
+        m["v9_object_classes"] = v9_obj_tags
+        if csew > 0 and cem == 0:
+            errors.append(f"unpaired v9 stitch container: CEmbOne={cem} CSewSeg={csew}")
+        elif cem == 0 and csew == 0 and v9_obj_tags == 0:
+            errors.append("truncated #PES0090: no stitch blocks and no v9 object records")
+    elif cem == 0 or csew == 0:
         errors.append(f"truncated PES: CEmbOne={cem} CSewSeg={csew}")
     elif magic == "#PES0001" and obj_count is not None and obj_count != cem:
         # The v1 header declares the object count at offset 16; v6/v9 use a different

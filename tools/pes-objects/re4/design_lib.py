@@ -4,10 +4,11 @@
 
 坐标一律用 PES 设计坐标 = 0.1 mm。
 """
+import os
 import pyembroidery
 from PIL import Image, ImageDraw
 
-SRC = "/mnt/c/Users/admin/Downloads/kiss-hybrid-v6-final/kiss-v6-final.pes"
+SRC = os.environ.get("V9_SOURCE_PES", "")
 
 
 # ---------------------------------------------------------------- 读源

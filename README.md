@@ -220,6 +220,8 @@ not image keys. Never put keys in chat, source files, issues or commits; use the
 | <code>API_AUTH_TOKEN</code> | empty | Bearer token for <code>/api/v1/*</code> and <code>/mcp</code>; empty = open local dev |
 | <code>PROTECT_FILES</code> | <code>false</code> | Also require bearer auth on <code>/files/*</code> (API/proxy mode; browser <code>&lt;img&gt;</code> tags on <code>/studio</code> cannot attach bearer headers) |
 | <code>PET_EMBROIDERY_BIN</code> | auto-detected | Path to the compiled Rust <code>pet-embroidery</code> Hybrid PES CLI |
+| <code>PES_OBJECTS</code> | <code>true</code> | Upgrade generated <code>.pes</code> files to PE-DESIGN <code>#PES0090</code> object containers (+ real PEC + SVG trailer) when a template is present |
+| <code>V9_TEMPLATE</code> | auto-discovered | Path to a licensed PE-DESIGN v9 sample (e.g. <code>StemAndCandlewick_Sample.pes</code>); you can also drop it in <code>data/templates/</code> |
 | <code>UPLOAD_TOKEN_SECRET</code> | falls back to API token | HMAC secret for signed studio upload links |
 | <code>UPLOAD_TOKEN_TTL_S</code> | <code>3600</code> | Upload link lifetime |
 | <code>MAX_UPLOAD_MB</code> | <code>25</code> | Upload and remote download cap |

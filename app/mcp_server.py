@@ -418,43 +418,68 @@ def create_mcp_server(settings: Settings | None = None):
         """
 
         try:
-            options = get_service().describe_options()
+            from app import pes_v9
+            from app.pipeline import hybrid_pes
+            from app.pipeline.stage3_digitize import ZigZagAdapter
+
+            svc = get_service()
+            options = svc.describe_options()
             providers = options.get("providers", [])
+            v9_stat = pes_v9.status(svc.settings)
+            rust_ready = hybrid_pes.is_available()
+            zigzag_ready = ZigZagAdapter(svc.settings).available
+            any_provider_ready = any(bool(p.get("available")) for p in providers)
             return {
                 "ok": True,
                 "bundled_credentials": False,
+                "environment_diagnostics": {
+                    "provider_ready": any_provider_ready,
+                    "rust_hybrid_pes_ready": rust_ready,
+                    "zigzag_cli_ready": zigzag_ready,
+                    "pes_v9_objects": v9_stat,
+                    "fresh_machine_checklist": [
+                        "1. 在项目根目录复制 .env.example 为 .env 并填入至少一个生图 Key（推荐 LK888_API_KEY）。",
+                        "2. （可选，推荐）编译 Rust Hybrid PES 工具：cd rust && cargo build --release。",
+                        "3. （可选，如需 PE-DESIGN 对象层）将正版 PE-DESIGN 的 StemAndCandlewick_Sample.pes 放到 data/templates/ 或在 .env 中设置 V9_TEMPLATE=/path/to/sample.pes。",
+                        "4. 重启服务后查看 /health 的 capabilities 字段确认各项 ready=true。",
+                    ],
+                },
                 "beginner_onboarding": {
                     "what_is_this": (
                         "这是一个『宠物照片 → 绣花文件』的本机服务。你给一张猫狗等宠物的照片，"
                         "它先把它画成适合刺绣的扁平色块画稿，再翻译成绣花机能读的针迹文件。"
                         "打个比方：像把照片先变成『填色画』，再变成『缝纫机走的路线图』。"
-                        "MCP 是让 AI 助手（比如 Qoder）能直接调用这套能力的接口；你只管说人话，助手来操作。"
+                        "MCP 是让 AI 助手能直接调用这套能力的接口；你只管说人话，助手来操作。"
                     ),
                     "software_and_services": [
-                        "本机 Python 服务（FastAPI + MCP）：跑在你电脑上，地址 http://127.0.0.1:8000，负责整条流水线。",
-                        "AI 生图服务（默认 lk888 / tt-image-2.6）：把照片画成刺绣风画稿，按张计费（约 0.03 元/张）。",
-                        "数字化引擎（ZigZag 或内置 pyembroidery）：把色块画稿变成真实针迹（PES v6 精确线色）。",
-                        "查看软件：ZigZag Studio（本机已装，可开 PES 看针迹）、浏览器（看预览图/工单）、Inkscape（编辑 SVG）。",
-                        "绣花机：最终读 PES/DST 等文件上机绣（Brother 系读 PES）。",
+                        "本机 Python 服务（FastAPI + MCP）：负责整条流水线，默认地址 http://127.0.0.1:8000。",
+                        "AI 生图服务（默认 lk888 / tt-image-2.6，或 Gemini / OpenAI / fal）：把照片画成刺绣风画稿。",
+                        "数字化引擎（内置工程化 pyembroidery，或可选 ZigZag CLI）：把色块画稿编译为精确线色 PES，并内嵌可编辑 SVG（ZZSVG001）。",
+                        "PE-DESIGN 对象层升级（可选，需本机 PE-DESIGN 样本模板）：把 PES 升级为 #PES0090 含 CEmbLine 对象记录 + 真实 PEC + 内嵌 SVG 三合一容器。",
+                        "查看与精修软件：PE-DESIGN NEXT（读 PES）、补丁版 ZigZag 或 Inkscape + Ink/Stitch（读 design_editable.svg 做全参数精修）、浏览器（看预览图/工单）。",
                     ],
                     "inputs_needed": [
                         "必填：一张宠物照片（本地路径 / 上传 / 网址均可）。",
                         "可选：风格（默认韩系柔绘 korean_soft）、色数、尺寸、线品牌、针法等；不填则自动推荐。",
-                        "已替你配好：生图 Key 在本机 .env，无需你再提供；切勿把 Key 发进对话。",
+                        (
+                            "当前生图提供商已就绪，无需重复提供 Key；切勿把 Key 发进对话。"
+                            if any_provider_ready
+                            else "首次使用请先在项目根目录 .env 中填入至少一个生图提供商 Key 并重启服务。"
+                        ),
                     ],
                     "adjustments": [
                         "风格：韩系柔绘(默认)/平涂布贴/极简线稿/复古徽章/可爱Q版/线绘色块。",
                         "颜色：色数 2-12、线品牌 Brother/DMC/Madeira（自动吸附真实线号）。",
                         "针法：填充/轮廓/十字绣等；轮廓：无/单线/三线/缎面；密度、尺寸、绣绷。",
-                        "局部修改：『项圈改蓝色』等（只重画局部）；回滚：回到任意历史版本。",
+                        "局部修改：『项圈改蓝色』或按 regions.json 里的 region_id 单独改某个区块的密度/角度/颜色；回滚：回到任意历史版本。",
                         "只改针线参数不重新生图、不扣费；改风格/提示词才重新生图。",
                     ],
                     "outputs": [
                         "画稿 PNG（AI 风格化）、量化稿 PNG（实际用的线色）。",
-                        "针迹预览 PNG（绣出来的模拟效果）。",
-                        "机器文件 PES/DST/JEF/VP3/EXP（PES v6 内嵌精确线色）。",
-                        "生产工单 worksheet.html（可打印，含线序/线号/尺寸/预计时间）。",
-                        "ZIP 打包（以上全部 + 可编辑 SVG + 分区数据）。",
+                        "针迹预览 PNG（从最终 PES 逆向解码渲染的真实走针效果）。",
+                        "机器文件 PES/DST/JEF/VP3/EXP（检测到 PE-DESIGN 模板时自动输出 #PES0090 对象+PEC+SVG 三合一，否则输出 #PES0060+SVG）。",
+                        "分层矢量工程文件 design_editable.svg（Inkscape + Ink/Stitch 原生全参数编辑）与 regions.json。",
+                        "生产工单 worksheet.html（可打印，含线序/线号/尺寸/预计工时）及 ZIP 一键打包。",
                     ],
                     "default_style": "korean_soft",
                     "ask_style_first": True,

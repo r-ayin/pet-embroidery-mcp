@@ -29,6 +29,13 @@ class HybridPesError(RuntimeError):
 
 def binary_path() -> Path | None:
     override = os.environ.get("PET_EMBROIDERY_BIN", "").strip()
+    if not override:
+        try:
+            from app.config import get_settings
+
+            override = (get_settings().pet_embroidery_bin or "").strip()
+        except Exception:  # noqa: BLE001
+            override = ""
     if override:
         path = Path(override)
         return path if path.exists() else None
@@ -161,11 +168,19 @@ def audit_report(pes_bytes: bytes, hoop_mm: tuple[float, float] = (130.0, 180.0)
     else:
         ver_tag = "v1"
     embedded = has_payload(pes_bytes)
+    has_cemb = bool(structure.get("has_cemb_one"))
+    has_csew = bool(structure.get("has_csew_seg"))
+    # Native #PES0090 object containers legitimately omit CEmbOne/CSewSeg,
+    # whereas v1/v6 require both blocks (and v9 must pair CSewSeg with CEmbOne).
+    if magic == "#PES0090":
+        pe_compat = (not has_csew) or has_cemb
+    else:
+        pe_compat = has_cemb and has_csew
     return {
         "passed": bool(report.get("passed")),
         "gates": gates,
         "structure": structure,
         "pes_format": f"hybrid_{ver_tag}" if embedded else f"pes_{ver_tag}",
-        "pe_design_compat": bool(structure.get("has_cemb_one") and structure.get("has_csew_seg")),
+        "pe_design_compat": pe_compat,
         "zigzag_editable": embedded,
     }

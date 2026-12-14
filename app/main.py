@@ -158,6 +158,9 @@ def create_app(service: EmbroideryService | None = None, settings: Settings | No
 
     @app.get("/health", tags=["meta"])
     async def health() -> dict[str, Any]:
+        from app import pes_v9
+        from app.pipeline import hybrid_pes
+
         return {
             "status": "ok",
             "service": settings.app_name,
@@ -165,6 +168,10 @@ def create_app(service: EmbroideryService | None = None, settings: Settings | No
             "auth_enabled": settings.auth_enabled(),
             "data_dir": str(settings.resolved_data_dir),
             "mcp": "/mcp",
+            "capabilities": {
+                "hybrid_pes_rust": hybrid_pes.is_available(),
+                "pes_v9_objects": pes_v9.status(settings),
+            },
         }
 
     # ----------------------------------------------------------------- studio

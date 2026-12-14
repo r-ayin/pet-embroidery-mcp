@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     zigzag_cmd_template: str = ""
     zigzag_timeout_s: int = 180
     allow_fallback_digitizer: bool = True
+    pet_embroidery_bin: str = ""
+    pes_objects: bool = True
+    v9_template: str = ""
 
     # -- providers ---------------------------------------------------------
     default_provider: str = "auto"

@@ -2,33 +2,60 @@
 
 PE-DESIGN shows a design as parametric objects only when the container carries
 object records (see tools/pes-objects/README.md). The digitizer writes plain v1/v6
-stitch files, so every .pes we hand out is upgraded here: the stitches of the same
-design are re-emitted as object elements, and the real PEC is grafted back so the
-file still sews exactly what it showed.
+stitch files (with an optional ZZSVG001 editable SVG trailer), so every .pes we
+hand out is upgraded here: the stitches of the same design are re-emitted as
+CEmbLine object elements, the real PEC is grafted back so the file sews exactly
+what it showed, and any editable SVG trailer is preserved so both PE-DESIGN and
+patched ZigZag can open the same file.
 
-Conversion needs a PE-DESIGN sample as the header template. Without one the file is
-left untouched - a stitch-level PES is still valid, just not editable as shapes.
+Conversion needs a PE-DESIGN v9 sample as the header template (auto-discovered
+from local data/templates/ or an installed PE-DESIGN, or configured via
+V9_TEMPLATE in .env / environment). Without one the file is left untouched - a
+stitch-level PES v6 (+ SVG trailer) is still valid, just not editable as shapes
+inside PE-DESIGN.
 """
 
 from __future__ import annotations
 
+import gzip
 import logging
 import os
 import shutil
+import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[1]
 OBJ = ROOT / "tools" / "pes-objects"
-SAMPLES = [
-    Path("/mnt/c/Program Files (x86)/Common Files/BIL/PE-DESIGN NEXT/Sample"),
-    Path("/mnt/c/Program Files/Common Files/BIL/PE-DESIGN NEXT/Sample"),
-    Path("C:/Program Files (x86)/Common Files/BIL/PE-DESIGN NEXT/Sample"),
-    Path("C:/Program Files/Common Files/BIL/PE-DESIGN NEXT/Sample"),
-]
+HYBRID_MAGIC = b"ZZSVG001"
+HYBRID_FOOTER = 16
+
+
+def _sample_roots() -> list[Path]:
+    """Candidate directories for auto-discovering a licensed PE-DESIGN v9 sample."""
+
+    roots: list[Path] = [ROOT / "data" / "templates"]
+    for drive in ("c", "d", "e"):
+        for base in (f"/mnt/{drive}", f"{drive.upper()}:"):
+            roots.extend(
+                [
+                    Path(f"{base}/Program Files (x86)/Common Files/BIL/PE-DESIGN NEXT/Sample"),
+                    Path(f"{base}/Program Files/Common Files/BIL/PE-DESIGN NEXT/Sample"),
+                    Path(f"{base}/Program Files (x86)/Common Files/BIL/PE-DESIGN 10/Sample"),
+                    Path(f"{base}/Program Files (x86)/Common Files/BIL/PE-DESIGN 11/Sample"),
+                    Path(f"{base}/PE-DESIGN-CN/Common Files/BIL/PE-DESIGN NEXT/Sample"),
+                    Path(f"{base}/PE-DESIGN-CN/program files/Brother/PE-DESIGN NEXT/Sample"),
+                ]
+            )
+    return roots
+
+
+SAMPLES = _sample_roots()
 PREFERRED = "StemAndCandlewick_Sample.pes"
 _discovered: dict[str, Path | None] = {}
 
@@ -41,18 +68,45 @@ def looks_like_v9(path: Path) -> bool:
         return False
 
 
-def discover_template() -> Path | None:
-    """Find a v9 sample from an installed PE-DESIGN, preferring the line-stitch one."""
-    if "path" in _discovered:
-        return _discovered["path"]
+def _extract_embedded_svg(path: Path) -> str | None:
+    """Extract an existing ZZSVG001 trailer SVG without requiring the Rust binary."""
+
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if len(data) < 12 + HYBRID_FOOTER or data[-8:] != HYBRID_MAGIC:
+        return None
+    length, crc = struct.unpack("<II", data[-HYBRID_FOOTER:-8])
+    begin = len(data) - HYBRID_FOOTER - length
+    if length == 0 or begin < 12:
+        return None
+    payload = data[begin : len(data) - HYBRID_FOOTER]
+    if (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
+        return None
+    try:
+        return gzip.decompress(payload).decode("utf-8")
+    except (OSError, EOFError, zlib.error, UnicodeDecodeError):
+        return None
+
+
+def discover_template(*, refresh: bool = False) -> Path | None:
+    """Find a v9 sample from data/templates or an installed PE-DESIGN."""
+
+    if not refresh and "path" in _discovered:
+        cached = _discovered["path"]
+        if cached is None or cached.exists():
+            return cached
     found: Path | None = None
-    for root in SAMPLES:
+    for root in _sample_roots():
         if not root.is_dir():
             continue
         preferred = list(root.rglob(PREFERRED))
         candidates = [p for p in preferred if looks_like_v9(p)]
         if not candidates:
             candidates = [p for p in sorted(root.rglob("*_Sample.pes")) if looks_like_v9(p)]
+        if not candidates and root.name == "templates":
+            candidates = [p for p in sorted(root.rglob("*.pes")) if looks_like_v9(p)]
         if candidates:
             found = candidates[0]
             break
@@ -60,16 +114,68 @@ def discover_template() -> Path | None:
     return found
 
 
-def template_path() -> Path | None:
-    override = os.environ.get("V9_TEMPLATE")
-    if override:
-        candidate = Path(override)
+def _settings_override(attr: str) -> Any:
+    try:
+        from app.config import get_settings
+
+        return getattr(get_settings(), attr, None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def template_path(settings: Any = None) -> Path | None:
+    if "V9_TEMPLATE" in os.environ:
+        override = os.environ.get("V9_TEMPLATE", "").strip()
+        if override:
+            candidate = Path(override)
+            return candidate if candidate.exists() else None
+        return None
+    cfg_val = getattr(settings, "v9_template", None) if settings is not None else _settings_override("v9_template")
+    if isinstance(cfg_val, str) and cfg_val.strip():
+        candidate = Path(cfg_val.strip())
         return candidate if candidate.exists() else None
     return discover_template()
 
 
-def enabled() -> bool:
-    return os.environ.get("PES_OBJECTS", "1").lower() not in {"0", "off", "false"}
+def enabled(settings: Any = None) -> bool:
+    if "PES_OBJECTS" in os.environ:
+        return os.environ.get("PES_OBJECTS", "1").lower() not in {"0", "off", "false"}
+    cfg_val = getattr(settings, "pes_objects", None) if settings is not None else _settings_override("pes_objects")
+    if isinstance(cfg_val, bool):
+        return cfg_val
+    return True
+
+
+def tools_present() -> bool:
+    return (OBJ / "re6" / "build_v9_runs.py").is_file() and (OBJ / "re7" / "graft_pec.py").is_file()
+
+
+def status(settings: Any = None) -> dict[str, Any]:
+    """Live diagnostic snapshot for /health and get_embroidery_setup_guide."""
+
+    is_enabled = enabled(settings)
+    has_tools = tools_present()
+    tpl = template_path(settings) if is_enabled else None
+    ready = bool(is_enabled and has_tools and tpl is not None)
+    if not is_enabled:
+        reason = "disabled via PES_OBJECTS=0"
+    elif not has_tools:
+        reason = "tools/pes-objects scripts missing from installation"
+    elif tpl is None:
+        reason = (
+            "no #PES0090 PE-DESIGN sample found; set V9_TEMPLATE in .env or copy a "
+            "licensed StemAndCandlewick_Sample.pes into data/templates/"
+        )
+    else:
+        reason = "ready"
+    return {
+        "enabled": is_enabled,
+        "tools_present": has_tools,
+        "template_found": tpl is not None,
+        "template_name": tpl.name if tpl is not None else None,
+        "ready": ready,
+        "reason": reason,
+    }
 
 
 def _run(cmd: list[str], timeout: int = 900) -> tuple[bool, str]:
@@ -82,14 +188,26 @@ def _run(cmd: list[str], timeout: int = 900) -> tuple[bool, str]:
     return True, done.stdout.strip()[-800:]
 
 
-def convert(path: Path, *, template: Path | None = None, keep_backup: bool = True) -> bool:
-    """Upgrade one .pes in place. Returns True when the file now carries objects."""
+def convert(
+    path: Path,
+    *,
+    template: Path | None = None,
+    keep_backup: bool = True,
+    svg_path: Path | None = None,
+    hoop_size_mm: str | None = None,
+    settings: Any = None,
+) -> bool:
+    """Upgrade one .pes in place to #PES0090 with object records, own PEC, and SVG trailer."""
+
     path = Path(path)
     if not path.exists() or path.suffix.lower() != ".pes":
         return False
     if looks_like_v9(path):
         return True
-    tpl = template or template_path()
+    if not tools_present():
+        log.warning("pes objects: tools/pes-objects scripts not found; leaving %s as stitch data", path.name)
+        return False
+    tpl = template or template_path(settings)
     if tpl is None:
         log.info("pes objects: no PE-DESIGN template found, leaving %s as stitch data", path.name)
         return False
@@ -100,42 +218,100 @@ def convert(path: Path, *, template: Path | None = None, keep_backup: bool = Tru
     final = work / "final.pes"
     python = sys.executable or "python3"
 
-    ok, out = _run([python, str(OBJ / "re6" / "build_v9_runs.py"),
-                    "--in", str(path), "--template", str(tpl),
-                    "--out", str(staged), "--budget", "0", "--palette-from-design"])
-    if not ok or not staged.exists():
-        log.warning("pes objects: element build failed for %s: %s", path.name, out)
-        return False
+    try:
+        # Resolve editable SVG so the upgraded #PES0090 retains its ZZSVG001 hybrid trailer.
+        resolved_svg: Path | None = None
+        if svg_path is not None and Path(svg_path).is_file():
+            resolved_svg = Path(svg_path)
+        else:
+            sibling_svg = path.with_name("design_editable.svg")
+            if sibling_svg.is_file():
+                resolved_svg = sibling_svg
+            else:
+                embedded = _extract_embedded_svg(path)
+                if embedded:
+                    extracted = work / "embedded.svg"
+                    extracted.write_text(embedded, encoding="utf-8")
+                    resolved_svg = extracted
 
-    ok, out = _run([python, str(OBJ / "re7" / "graft_pec.py"),
-                    "--src", str(path), "--container", str(staged), "--out", str(final)])
-    if not ok or not final.exists():
-        log.warning("pes objects: PEC graft failed for %s: %s", path.name, out)
-        return False
+        ok, out = _run(
+            [
+                python,
+                str(OBJ / "re6" / "build_v9_runs.py"),
+                "--in",
+                str(path),
+                "--template",
+                str(tpl),
+                "--out",
+                str(staged),
+                "--budget",
+                "0",
+                "--palette-from-design",
+            ]
+        )
+        if not ok or not staged.exists():
+            log.warning("pes objects: element build failed for %s: %s", path.name, out)
+            return False
 
-    if not looks_like_v9(final):
-        log.warning("pes objects: %s did not come back as a v9 container", path.name)
-        return False
+        graft_cmd = [
+            python,
+            str(OBJ / "re7" / "graft_pec.py"),
+            "--src",
+            str(path),
+            "--container",
+            str(staged),
+            "--out",
+            str(final),
+        ]
+        if hoop_size_mm and "x" in hoop_size_mm.lower():
+            graft_cmd.extend(["--hoop", hoop_size_mm])
+        if resolved_svg is not None:
+            graft_cmd.extend(["--svg", str(resolved_svg)])
 
-    if keep_backup:
-        backup = path.with_name(path.stem + ".stitch-only" + path.suffix)
-        if not backup.exists():
-            shutil.copy2(path, backup)
-    shutil.copy2(final, path)
-    shutil.rmtree(work, ignore_errors=True)
-    log.info("pes objects: %s upgraded to v9 with object records", path.name)
-    return True
+        ok, out = _run(graft_cmd)
+        if not ok or not final.exists():
+            log.warning("pes objects: PEC graft failed for %s: %s", path.name, out)
+            return False
+
+        if not looks_like_v9(final):
+            log.warning("pes objects: %s did not come back as a v9 container", path.name)
+            return False
+
+        if keep_backup:
+            backup = path.with_name(path.stem + ".stitch-only" + path.suffix)
+            if not backup.exists():
+                shutil.copy2(path, backup)
+        shutil.copy2(final, path)
+        log.info(
+            "pes objects: %s upgraded to v9 with object records (hybrid_svg=%s)",
+            path.name,
+            resolved_svg is not None,
+        )
+        return True
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
-def upgrade_many(paths) -> dict[str, bool]:
+def upgrade_many(
+    paths,
+    *,
+    svg_path: Path | None = None,
+    hoop_size_mm: str | None = None,
+    settings: Any = None,
+) -> dict[str, bool]:
     result: dict[str, bool] = {}
-    if not enabled():
+    if not enabled(settings):
         return result
     for raw in paths:
         p = Path(raw)
         if p.suffix.lower() == ".pes":
             try:
-                result[str(p)] = convert(p)
+                result[str(p)] = convert(
+                    p,
+                    svg_path=svg_path,
+                    hoop_size_mm=hoop_size_mm,
+                    settings=settings,
+                )
             except Exception as exc:  # noqa: BLE001 - never fail an export over this
                 log.warning("pes objects: %s skipped: %s", p, exc)
                 result[str(p)] = False

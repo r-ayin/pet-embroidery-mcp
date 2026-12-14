@@ -213,6 +213,29 @@ def resample(run_pts, n):
     return dl._uniform_in_run(run_pts, n)
 
 
+def ensure_min_points(pts, min_pts=MIN_PTS):
+    """Ensure a polyline has at least min_pts vertices by linear subdivision.
+
+    PE-DESIGN stores (n - delta) at +0x12E/+0x13A; when n <= delta the derived
+    count hits 0 or wraps u16 and can crash PE-DESIGN on open.
+    """
+    pts = list(pts)
+    if len(pts) >= min_pts or len(pts) < 2:
+        return pts
+    segs = len(pts) - 1
+    need = min_pts - 1
+    out = []
+    for i in range(need):
+        t = i * segs / float(need)
+        idx = min(int(t), segs - 1)
+        frac = t - idx
+        x0, y0 = pts[idx]
+        x1, y1 = pts[idx + 1]
+        out.append((int(round(x0 + (x1 - x0) * frac)), int(round(y0 + (y1 - y0) * frac))))
+    out.append(pts[-1])
+    return out
+
+
 def split_points(pts, maxp):
     """超长折线折半拆成多段（相邻段共享端点，保持连续），每段 <= maxp 点。"""
     if maxp < 4 or len(pts) <= maxp:
@@ -253,6 +276,9 @@ def selfcheck(path, ns, delta, cids):
             if got != want:
                 badc.append("e%d@0x%X=%d(want %d)" % (i, off, got, want))
     chk(not badc, "派生计数 0x12E/0x13A == n-%d" % delta, "; ".join(badc[:6]))
+    short = [i for i, n_pts in enumerate(ns) if n_pts < MIN_PTS]
+    chk(not short, "每元素点数 >= %d（避免派生计数归零）" % MIN_PTS,
+        "过短元素: %s" % short[:6] if short else "")
     badk = []
     for i, e in enumerate(p["elems"]):
         got = struct.unpack_from("<H", d, e["body_off"] + COLOR_OFF)[0]
@@ -334,6 +360,7 @@ def main(argv=None):
         if a.place == "abs":
             pts = [(x + tx, y + ty) for x, y in pts]
         for chunk in split_points(pts, a.max_points):
+            chunk = ensure_min_points(chunk, MIN_PTS)
             elems.append((chunk, run["block"], ri))
 
     out = bytearray(header)
