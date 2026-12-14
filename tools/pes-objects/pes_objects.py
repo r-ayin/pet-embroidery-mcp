@@ -56,8 +56,9 @@ def describe(path: Path) -> dict:
         if len(body) >= 0x80:
             box = struct.unpack_from("<8h", body, 0)
             item.update(box=box, thread=struct.unpack_from("<H", body, 0x2E)[0],
-                        density=struct.unpack_from("<H", body, 0x64)[0],
-                        angle=struct.unpack_from("<H", body, 0x76)[0])
+                        fill_thread=struct.unpack_from("<H", body, 0x96)[0],
+                        density=struct.unpack_from("<H", body, 0x76)[0],
+                        angle=struct.unpack_from("<H", body, 0x94)[0])
             item["bbox_mm"] = [round(v / 10.0, 2) for v in box[:4]]
         if name in LINE_CLASSES and len(body) >= POINT_AT + 2:
             n = struct.unpack_from("<H", body, POINT_AT)[0]
