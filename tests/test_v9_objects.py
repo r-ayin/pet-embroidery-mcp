@@ -14,8 +14,8 @@ from scripts.audit_pes_pe_design import audit as pe_design_audit
 from tests.test_api_and_mcp import wait_for_job
 
 _REQUIRES_TEMPLATE = pytest.mark.skipif(
-    pes_v9.template_path() is None,
-    reason="PE-DESIGN v9 sample template not installed (set V9_TEMPLATE or drop sample into data/templates/)",
+    pes_v9.template_path() is None and pes_v9.fill_template_path() is None,
+    reason="PE-DESIGN v9 sample template not installed (set V9_TEMPLATE/V9_FILL_TEMPLATE or drop sample into data/templates/)",
 )
 
 
@@ -100,6 +100,40 @@ def test_generated_pes_carries_object_records(client: TestClient, photo_bytes: b
             assert rust_report["zigzag_editable"] is True
         pe_report = pe_design_audit(probe, hoop_override=(150.0, 150.0))
         assert pe_report["passed"] is True, pe_report["errors"]
+
+        # Verify every v9 object's +0x2E thread index resolves to a real region colour
+        # (prevents colour-scrambling regressions when graft_pec rebuilds the thread table).
+        import json as _json
+        import struct as _struct
+        import sys as _sys
+
+        tools_root = Path(__file__).resolve().parents[1] / "tools" / "pes-objects"
+        for sub in (tools_root, tools_root / "re8"):
+            if str(sub) not in _sys.path:
+                _sys.path.insert(0, str(sub))
+        import split_elements_v2 as _se2
+        import v9layout as _v9layout
+
+        parsed = _se2.parse(str(probe))
+        blob = parsed["data"]
+        stop = parsed["elems"][0][0] - 2
+        tt = _v9layout.locate_thread_table(blob, stop)
+        assert tt is not None and tt["count"] >= 1
+        tt_hexes = ["#" + r["rgb"].hex().upper() for r in tt["recs"]]
+
+        bundle_url = payload.get("download_url") or payload.get("bundle_url") or payload.get("zip_url")
+        archive = zipfile.ZipFile(io.BytesIO(client.get(bundle_url.replace("http://testserver", "")).content))
+        reg_name = next(n for n in archive.namelist() if n.endswith("regions.json"))
+        reg_doc = _json.loads(archive.read(reg_name).decode("utf-8"))
+        valid_hexes = {r["thread_hex"].upper() for r in reg_doc.get("regions", [])}
+        for _tag_off, body_off, _blen, _kind, cls in parsed["elems"]:
+            if cls != "CEmbLine":
+                continue
+            cid = _struct.unpack_from("<H", blob, body_off + 0x2E)[0]
+            npts = _struct.unpack_from("<H", blob, body_off + 0x142)[0]
+            assert 0 <= cid < len(tt_hexes), f"OOB color index {cid} vs {len(tt_hexes)}"
+            assert tt_hexes[cid] in valid_hexes, f"object color {tt_hexes[cid]} not in {valid_hexes}"
+            assert npts >= 4, f"degenerate polygon with only {npts} points"
 
 async def _mcp_export(settings, project_id: str, revision_id: str) -> dict:
     from app.mcp_server import create_mcp_server
@@ -209,6 +243,7 @@ def test_fresh_machine_without_template_degrades_gracefully_to_hybrid_v6(
     monkeypatch, client: TestClient, photo_bytes: bytes
 ):
     monkeypatch.setenv("V9_TEMPLATE", "/nonexistent-v9-template.pes")
+    monkeypatch.setenv("V9_FILL_TEMPLATE", "/nonexistent-v9-fill-template.pes")
     data = _new_project(client, photo_bytes)
     bundle = client.post(
         f"/api/v1/projects/{data['project_id']}/export",
@@ -227,4 +262,6 @@ def test_fresh_machine_without_template_degrades_gracefully_to_hybrid_v6(
     assert health.status_code == 200
     caps = health.json()["capabilities"]
     assert caps["pes_v9_objects"]["ready"] is False
+    assert caps["pes_v9_objects"]["effective_mode"] == "none"
     assert caps["pes_v9_objects"]["template_found"] is False
+    assert caps["pes_v9_objects"]["fill_template_found"] is False

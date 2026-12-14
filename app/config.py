@@ -72,7 +72,9 @@ class Settings(BaseSettings):
     allow_fallback_digitizer: bool = True
     pet_embroidery_bin: str = ""
     pes_objects: bool = True
+    v9_mode: str = "regions"
     v9_template: str = ""
+    v9_fill_template: str = ""
 
     # -- providers ---------------------------------------------------------
     default_provider: str = "auto"

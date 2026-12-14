@@ -349,6 +349,23 @@ def objects_bbox(objs):
     return min(xs0), min(ys0), max(xs1), max(ys1)
 
 
+def _nearest_rgb_index(rgb, palette):
+    """Find exact RGB match in palette (list of 0xRRGGBB ints), else nearest Euclidean."""
+    try:
+        return palette.index(rgb)
+    except ValueError:
+        r0, g0, b0 = (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF
+        best_i, best_d = 0, 1 << 30
+        for i, p in enumerate(palette):
+            dr = r0 - ((p >> 16) & 0xFF)
+            dg = g0 - ((p >> 8) & 0xFF)
+            db = b0 - (p & 0xFF)
+            d = dr * dr + dg * dg + db * db
+            if d < best_d:
+                best_i, best_d = i, d
+        return best_i
+
+
 # ------------------------------------------------------------------ 移植
 def graft(src, container, out, pec_name=None, hoop=None, tail_mode="source",
           svg=None, verify=False, stitch_block=False):
@@ -399,6 +416,15 @@ def graft(src, container, out, pec_name=None, hoop=None, tail_mode="source",
                    "字段（count=%d，表 @0x%X..0x%X）" % (tt_count, cut_count, cut_tail))
 
     prefix = bytearray(cd[:ch["pec"]])
+    old_rgbs = [int.from_bytes(r["rgb"], "big") for r in tt_recs]
+    expected_obj_rgbs = []
+    for e in object_elems(cobjs):
+        cid = e["color_id"]
+        if cid is not None and 0 <= cid < len(old_rgbs):
+            expected_obj_rgbs.append(old_rgbs[cid])
+        else:
+            expected_obj_rgbs.append(None)
+
     need_rgb_fix = False
     if src_threads and len(src_threads) >= ncolors:
         for i in range(ncolors):
@@ -409,7 +435,8 @@ def graft(src, container, out, pec_name=None, hoop=None, tail_mode="source",
     if tt_count != ncolors or need_rgb_fix:
         if not src_threads or len(src_threads) < ncolors:
             raise SystemExit("线程表要重建，但拿不到源设计 %d 条线程 RGB" % ncolors)
-        recs = [make_thread_record("%03d" % (800 + i), "%06X" % src_threads[i], "C%d" % (i + 1))
+        new_rgbs = src_threads[:ncolors]
+        recs = [make_thread_record("%03d" % (800 + i), "%06X" % new_rgbs[i], "C%d" % (i + 1))
                 for i in range(ncolors)]
         blob = b"".join(recs)
         # 只重写 [count 字段, 表尾) 这一段，后面接 cd[表尾:PEC]（对象数 + 对象段 +
@@ -417,14 +444,23 @@ def graft(src, container, out, pec_name=None, hoop=None, tail_mode="source",
         # prefix，输出变成「旧 PEC 留在对象段之后 + 新 PEC 接在文件末尾」。
         prefix = (bytearray(cd[:cut_count]) + struct.pack("<H", ncolors) + blob
                   + bytearray(cd[cut_tail:ch["pec"]]))
-        log.append("线程表重建：%d -> %d 条（prefix %+d B）"
-                   % (tt_count, ncolors, len(prefix) - ch["pec"]))
+        header_delta = len(prefix) - ch["pec"]
+        remapped = 0
+        for e, want_rgb in zip(object_elems(cobjs), expected_obj_rgbs):
+            if want_rgb is None or e["body_len"] < 0x30:
+                continue
+            new_cid = _nearest_rgb_index(want_rgb, new_rgbs)
+            if new_cid != e["color_id"]:
+                struct.pack_into("<H", prefix, e["body_off"] + header_delta + 0x2E, new_cid)
+                remapped += 1
+        log.append("线程表重建：%d -> %d 条（prefix %+d B，对象色号重映射 %d/%d）"
+                   % (tt_count, ncolors, header_delta, remapped, len(expected_obj_rgbs)))
     else:
         log.append("线程表：%d 条 == PEC palette %d，RGB 与源一致，无需重建"
                    % (tt_count, ncolors))
 
     # ---- 2) 固定区2 #1/#2（绣框 W/H, mm）
-    if hoop is not None:
+    if hoop is not None and ch["fixed2_off"] + 6 <= cut_count:
         struct.pack_into("<HH", prefix, ch["fixed2_off"] + 2, hoop[0], hoop[1])
         log.append("固定区2 #1/#2（绣框）= %d x %d mm" % hoop)
 
@@ -495,6 +531,18 @@ def graft(src, container, out, pec_name=None, hoop=None, tail_mode="source",
             if int.from_bytes(ntt_recs[i]["rgb"], "big") != src_threads[i]:
                 rgb_ok = False
     chk(rgb_ok, "S5 线程 RGB == 源设计", ",".join(t["rgb"].hex().upper() for t in ntt_recs))
+    obj_rgb_bad = 0
+    for e, want_rgb in zip(object_elems(nobjs), expected_obj_rgbs):
+        if want_rgb is None or e["color_id"] is None:
+            continue
+        if not (0 <= e["color_id"] < len(ntt_recs)):
+            obj_rgb_bad += 1
+        else:
+            got_rgb = int.from_bytes(ntt_recs[e["color_id"]]["rgb"], "big")
+            if got_rgb != want_rgb and want_rgb in [int.from_bytes(r["rgb"], "big") for r in ntt_recs]:
+                obj_rgb_bad += 1
+    chk(obj_rgb_bad == 0, "S5 对象色号 +0x2E 颜色一致",
+        "不匹配 %d / %d" % (obj_rgb_bad, len(expected_obj_rgbs)))
     a_end, b_end = nobjs["residual"]
     n_obj_blocks = len(object_elems(nobjs))
     chk(n_obj_blocks == nobjs["count"] == cobjs["count"], "S2 对象数",

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-FILL_ROLES = {"base_fill", "secondary_fill", "micro_highlight"}
+FILL_ROLES = {"base_fill", "secondary_fill", "micro_highlight", "wide_satin"}
 STROKE_ROLES = {"satin_border", "triple_run", "fine_line", "narrow_satin", "outline"}
 
 _NUM = re.compile(r"-?\d+(?:\.\d+)?")
