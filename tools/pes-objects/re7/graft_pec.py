@@ -39,6 +39,13 @@ import sys
 import zlib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from v9layout import (  # noqa: E402
+    cstr,
+    locate_thread_table,
+    thread_record,
+)
+
 V9_MAGIC = b"#PES0090"
 PEC_HEADER = 512
 THUMB = 228            # 48x38 单色位图 = 6 B x 38 行
@@ -117,71 +124,10 @@ def make_thread_record(catalog, rgb_hex, name):
             + bytes([len(nm)]) + nm + bytes([10]) + b"EMBROIDERY" + b"\x00")
 
 # ------------------------------------------------------------------ 线程表定位
-def _cstr(d, p, limit):
-    """读 u8 长度前缀字符串；越界返回 (None, p)。"""
-    if p >= limit:
-        return None, p
-    n = d[p]
-    if p + 1 + n > limit:
-        return None, p
-    return bytes(d[p + 1:p + 1 + n]), p + 1 + n
+# 线程表定位与记录解析已抽到 ../v9layout.py（两种头部排布通用）
+_cstr = cstr
+_thread_record = thread_record
 
-
-def _thread_record(d, p, limit):
-    """解析一条 v9 线程记录，非法返回 None。
-
-    记录 = u8 len + catalog(纯数字) + RGB u8x3 + 00 + 0A 00 00 00
-           + u8 len + name + u8 len + "EMBROIDERY" + u8 0
-    """
-    cat, q = _cstr(d, p, limit)
-    if cat is None or not (1 <= len(cat) <= 6) or not all(48 <= c <= 57 for c in cat):
-        return None
-    if q + 4 > limit:
-        return None
-    rgb = bytes(d[q:q + 3])
-    q += 3
-    if d[q] != 0:
-        return None
-    q += 1
-    if bytes(d[q:q + 4]) != b"\x0a\x00\x00\x00":
-        return None
-    q += 4
-    name, q = _cstr(d, q, limit)
-    typ, q = _cstr(d, q, limit)
-    empty, q = _cstr(d, q, limit)
-    if typ != b"EMBROIDERY" or empty != b"" or name is None:
-        return None
-    return dict(start=p, end=q, catalog=cat, rgb=rgb, name=name)
-
-
-def locate_thread_table(d, stop, lo=0x40, hi=0x2000):
-    """定位「正好止于对象数 u16」的线程表。
-
-    v9 头有两种排布：官方样本（parse_v9_header 的固定字段顺序成立）与
-    PE-DESIGN tutorial 克隆（元数据后还有一段数据，线程表落在更后面，
-    此时 parse_v9_header 会把 0 误读成 thread_count）。两者的共同不变式是
-    线程表结束偏移 == 对象数 u16 偏移（= 首元素 tag_off - 2），据此定位。
-
-    返回 dict(count_off, count, recs, end)；找不到返回 None。
-    """
-    hi = min(hi, stop, len(d) - 1)
-    for off in range(lo, hi - 1):
-        cnt = u16(d, off)
-        if not (1 <= cnt <= 64):
-            continue
-        p = off + 2
-        recs = []
-        ok = True
-        for _ in range(cnt):
-            r = _thread_record(d, p, min(len(d), stop + 0x1000))
-            if r is None:
-                ok = False
-                break
-            recs.append(r)
-            p = r["end"]
-        if ok and p == stop:
-            return dict(count_off=off, count=cnt, recs=recs, end=p)
-    return None
 
 # ------------------------------------------------------------------ PEC
 def pec_end_marker(d, off, core):

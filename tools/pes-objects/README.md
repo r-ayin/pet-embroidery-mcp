@@ -1,23 +1,22 @@
 # PE-DESIGN PES object records
 
-PE-DESIGN's own `.pes` files carry, next to the compiled stitches, one record per
-**parametric object** (circle, line, rectangle, special shape, punch, built-in text).
-Those records are what lets the software show a design as editable shapes and
-regenerate stitches when a shape changes. Brother never documented them; everything
-here comes from byte diffing 42 official samples and from decompiling the writer
-inside `Embedit.exe`.
+PE-DESIGN keeps, next to the compiled stitches, one record per **parametric object**
+(circle, line, rectangle, special shape, punch, built-in text). Those records are what
+lets the software show a design as editable shapes and regenerate stitches when a shape
+changes. Brother never documented them; everything here comes from byte diffing 40+
+official samples and from decompiling the writer inside `Embedit.exe`.
 
-## Layout (verified)
+## Container layout (verified)
 
 ```text
 "#PES0090"
 u32  pec_offset
-... header: name/category/author strings, hoop, 4 variable sections, thread table ...
+...  header: name/category/author strings, hoop, 4 variable sections, thread table ...
 u16  N                      object count; the thread table ends exactly two bytes before it
      N x element            2-byte class tag + body
                             0xFFFF -> new class: u16 schema, u16 name length, name
                             0x8000|idx -> reference to an already seen class
-     residue                 16 zero bytes + 3N rows of (u32 id, u32 item, u32 1)
+     residue                 16 zero bytes + 24N bytes of (u32 id, u32 item, u32 1)
      object table            12N bytes
 PEC  section                what the machine actually sews
 ```
@@ -32,38 +31,78 @@ Element body lengths:
 
 Body offsets that matter: `+0x00` two RECTs (tight box, grown box), `+0x10` 6 x f32
 affine (m4/m5 are the absolute translation in 0.1 mm), `+0x2E` u16 thread index,
-`+0x12E` and `+0x13A` counters that must track `n - 2`.
+`+0x64` u16 fill density x10 (45 = 4.5 lines/mm), `+0x76` u16 fill angle in degrees,
+`+0x12E` and `+0x13A` counters that must track `n - delta`, `+0x142` the point stream.
+
+## Invariants learned the hard way
+
+1. **The thread table ends at the object-count u16** (= first element offset - 2).
+   Absolute offsets differ between the official layout and a tutorial-cloned header;
+   `parse_v9_header` reads the official one and reports `thread_count = 0` for the other.
+   Use `v9layout.locate_thread_table()` whenever a file may come from either writer.
+2. **Element boundaries are solved, not searched.** A plain scan for `FF FF` hits data
+   inside bodies; `re8/split_elements_v2.py` solves the split by constraint and reaches
+   36/40 official samples with byte-exact reassembly.
+3. **Count, tags and body lengths must agree.** A file where they disagree opens as
+   "无标题" (untitled) or crashes on load.
+4. **PE-DESIGN does not re-stitch on open.** It loads the PEC that is in the file and
+   writes back the same bytes on save, even when object records disagree with it. The
+   status bar still counts from the objects, so "status bar changed" is not proof that
+   the PEC changed.
+5. **Saving inside PE-DESIGN rewrites the PEC**; re-run `graft_pec.py` afterwards if the
+   file must keep sewing exactly what it shows.
 
 ## Tools
 
 | file | purpose |
 |---|---|
-| `pes_objects.py` | list object records of any PES |
-| `re2/split_elements.py` | split a v9 object section into elements and verify byte-exact reassembly |
-| `re3/build_shape_pes.py` | minimal v9 writer for a single synthetic shape |
-| `re4/build_v9.py` | design PES -> one element per colour block |
-| `re6/build_v9_runs.py` | design PES -> one element per stitch run (no false joins) |
-| `re5/color_map.py` | set per-object thread colour (writes `+0x2E` and rebuilds the thread table) |
+| `v9layout.py` | shared helpers: thread-record decode, `locate_thread_table()`, colours |
+| `pes_objects.py` | list every object of a v9 file: class, offsets, n, density, angle, thread |
+| `re2/split_elements.py` | first splitter (fixed offsets); kept for regression |
+| `re8/split_elements_v2.py` | constraint solver: split + byte-exact reassembly, 36/40 samples |
+| `re8/region_geometry.py` | join Stage 3 `design_editable.svg` with `regions.json` into polygons |
+| `re9/build_v9_regions.py` | **region writer**: one closed fill object per region (density/angle live) |
+| `re6/build_v9_runs.py` | stitch-run writer: one object per run (fallback mode) |
+| `re4/build_v9.py` | one object per colour block |
+| `re5/color_map.py` | set per-object thread colour (writes `+0x2E`, rebuilds the thread table) |
 | `re5/palette_from_design.py` | read a design's colour blocks as `#RRGGBB` |
-| `re7/graft_pec.py` | replace the container's PEC with a design's real PEC so the machine sews it |
+| `re7/graft_pec.py` | replace a container's PEC with a design's real PEC (+ optional SVG trailer) |
+| `re3/build_shape_pes.py` | minimal writer for one synthetic shape |
+
+## Region mode
+
+Stage 3 already knows the design as colour regions: `regions.json` carries role, angle,
+density and thread for each one, `design_editable.svg` carries the outlines as plain
+polylines keyed by `data-region-id`. `re9/build_v9_regions.py` turns each fill region into
+a closed `CEmbLine` whose density and angle fields stay editable in PE-DESIGN:
+
+```bash
+python re9/build_v9_regions.py --svg design_editable.svg --regions regions.json \
+    --template "/path/to/tutorial_6-autopunch.pes" --out design.pes --split-subpaths
+```
+
+`--split-subpaths` emits one object per sub-path. Without it, a region with holes becomes
+a single polygon whose bridging segment would be sewn as a visible line.
 
 ## Requirements
 
-The writer clones a header from a PE-DESIGN sample, because the header carries
-fields no exporter can invent. Point `V9_TEMPLATE` at any `#PES0090` sample, e.g.
+Writers clone a header from a PE-DESIGN sample, because the header carries fields no
+exporter can invent. Two samples are used:
 
-```bash
-export V9_TEMPLATE="/path/to/PE-DESIGN/Sample/Layout & Editing/StemAndCandlewick_Sample.pes"
-tools/hybrid-pipeline/build_v9.sh design.pes out/ 800
-```
+| purpose | sample |
+|---|---|
+| line/run writers | `Sample/Layout & Editing/StemAndCandlewick_Sample.pes` |
+| region writer | `Tutorial/Tutorial_6/tutorial_6-autopunch.pes` (has a closed fill) |
 
-Samples ship with PE-DESIGN NEXT and are not redistributed here.
+Set `V9_TEMPLATE` / `V9_FILL_TEMPLATE` to override; `app/pes_v9.py` discovers both
+automatically from an installed PE-DESIGN. Samples ship with PE-DESIGN and are not
+redistributed here.
 
-## Verification rules learned the hard way
+## Verification rules
 
-* A file name in the window title is **not** proof of success: a crashing file keeps
-  the title. Check title + no runtime error dialog + status bar numbers.
-* PE-DESIGN's status bar counts stitches recomputed from the objects; the PEC stitch
-  count is different. Neither is "the" number.
-* Saving inside PE-DESIGN overwrites the PEC with a regenerated one; re-run
-  `graft_pec.py` afterwards.
+* A file name in the window title is **not** proof of success: a crashing file keeps the
+  title. Check title + no runtime-error dialog + a status bar that has numbers.
+* PE-DESIGN's status bar counts stitches recomputed from the objects; the PEC stitch count
+  is a different number. Neither is "the" number.
+* The sewing-attributes panel shows defaults for the *next* object, not the selected one;
+  it cannot be used to read a file's parameters.

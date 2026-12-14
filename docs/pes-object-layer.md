@@ -52,3 +52,21 @@ design.stitch-only.pes  -> the original stitch-level file, kept for shops that
                            only need stitches or want to compare the two
 design.dst / .jef / ... -> converted from the stitch-level original
 ```
+## Two writers, one switch
+
+| mode | objects | when |
+|---|---|---|
+| `regions` (default) | one closed fill object per Stage 3 region, sub-paths split | `regions.json` + `design_editable.svg` present and a fill template is found |
+| `runs` (fallback) | one object per stitch run | no regions data, or `V9_MODE=runs` |
+
+Region mode is what makes the design editable the way PE-DESIGN's own files are: each
+colour block becomes a closed fill whose density (`+0x64`) and angle (`+0x76`) can be
+dragged in the sewing-attributes panel, and PE-DESIGN regenerates that block's tatami
+fill on save. Run mode stays available because it needs no regions data.
+
+The fill template is discovered automatically (`V9_FILL_TEMPLATE` to override), preferring
+`Tutorial/Tutorial_6/tutorial_6-autopunch.pes` because it carries a closed fill object to
+clone the attribute header from.
+
+See [tools/pes-objects/README.md](../tools/pes-objects/README.md) for the byte layout,
+the invariants, and the verification rules.
