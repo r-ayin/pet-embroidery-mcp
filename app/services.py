@@ -814,9 +814,19 @@ class EmbroideryService:
                 if not relative:
                     continue
                 path = self.abs_path(relative)
+                if path.exists() and fmt == "pes":
+                    # Revisions digitized before the object layer existed get upgraded
+                    # on export, so every download is shapes, not just stitches.
+                    pes_v9.convert(path)
                 if path.exists():
                     archive.write(path, f"{folder}/design.{fmt}")
                     included.append(path.name)
+                    # Keep the stitch-level original next to the object container so a
+                    # shop that only needs stitches can tell the two apart.
+                    plain = path.with_name(path.stem + ".stitch-only" + path.suffix)
+                    if plain.exists():
+                        archive.write(plain, f"{folder}/design.stitch-only.{fmt}")
+                        included.append(plain.name)
             rev_stats = revision.get("stitch_stats") or {}
             rev_dir = self.revision_dir(project_id, resolved)
             svg_rel = rev_stats.get("editable_svg_rel") or (

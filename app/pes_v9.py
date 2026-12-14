@@ -23,15 +23,49 @@ log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[1]
 OBJ = ROOT / "tools" / "pes-objects"
-FALLBACK_TEMPLATE = Path(
-    "/mnt/c/Program Files (x86)/Common Files/BIL/PE-DESIGN NEXT/Sample/Layout & Editing/"
-    "StemAndCandlewick_Sample.pes"
-)
+SAMPLES = [
+    Path("/mnt/c/Program Files (x86)/Common Files/BIL/PE-DESIGN NEXT/Sample"),
+    Path("/mnt/c/Program Files/Common Files/BIL/PE-DESIGN NEXT/Sample"),
+    Path("C:/Program Files (x86)/Common Files/BIL/PE-DESIGN NEXT/Sample"),
+    Path("C:/Program Files/Common Files/BIL/PE-DESIGN NEXT/Sample"),
+]
+PREFERRED = "StemAndCandlewick_Sample.pes"
+_discovered: dict[str, Path | None] = {}
+
+
+def looks_like_v9(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(8) == b"#PES0090"
+    except OSError:
+        return False
+
+
+def discover_template() -> Path | None:
+    """Find a v9 sample from an installed PE-DESIGN, preferring the line-stitch one."""
+    if "path" in _discovered:
+        return _discovered["path"]
+    found: Path | None = None
+    for root in SAMPLES:
+        if not root.is_dir():
+            continue
+        preferred = list(root.rglob(PREFERRED))
+        candidates = [p for p in preferred if looks_like_v9(p)]
+        if not candidates:
+            candidates = [p for p in sorted(root.rglob("*_Sample.pes")) if looks_like_v9(p)]
+        if candidates:
+            found = candidates[0]
+            break
+    _discovered["path"] = found
+    return found
 
 
 def template_path() -> Path | None:
-    candidate = Path(os.environ.get("V9_TEMPLATE") or FALLBACK_TEMPLATE)
-    return candidate if candidate.exists() else None
+    override = os.environ.get("V9_TEMPLATE")
+    if override:
+        candidate = Path(override)
+        return candidate if candidate.exists() else None
+    return discover_template()
 
 
 def enabled() -> bool:
@@ -46,14 +80,6 @@ def _run(cmd: list[str], timeout: int = 900) -> tuple[bool, str]:
     if done.returncode != 0:
         return False, (done.stderr or done.stdout or "").strip()[-800:]
     return True, done.stdout.strip()[-800:]
-
-
-def looks_like_v9(path: Path) -> bool:
-    try:
-        with path.open("rb") as fh:
-            return fh.read(8) == b"#PES0090"
-    except OSError:
-        return False
 
 
 def convert(path: Path, *, template: Path | None = None, keep_backup: bool = True) -> bool:
