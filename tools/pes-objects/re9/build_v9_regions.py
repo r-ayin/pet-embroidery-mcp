@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""build_v9_regions.py -- Stage-3 colour regions -> PES v9 native filled objects.
+
+One CEmbLine element per colour region.  The 0x142-byte attribute header is
+cloned from a *closed fill* CEmbLine found in a real PE-DESIGN sample (the
+'auto punch' object: all point flags 0, +0x02A = 1, +0x074 = 2, closed ring).
+Only the fields below are rewritten; everything else is inherited byte for
+byte, so unknown semantics (+0x066 stitch code, +0x072 underlay, +0x02A
+stroke switch, +0x094, ...) stay exactly as the sample wrote them.
+
+Rewritten per object:
+  +0x000  8 x i16   RECT1 tight bbox / RECT2 grown by the template margin
+  +0x010  6 x f32   affine m0..m3 = template, m4/m5 = global page translation
+  +0x02E  u16       thread-table index (0 based) of the region colour
+  +0x064  u16       round(10 / density_mm)     (4.5 lines/mm -> 45)
+  +0x076  u16       round(angle_deg) % 360
+  +0x12E  u16       n - delta1   (delta reverse-engineered from the template)
+  +0x13A  u16       n - delta2
+  +0x142  u16       n point groups, each 7 x i16 (x, y, h1x, h1y, h2x, h2y, flag)
+
+Container (same formula as re4/re6, verified by split_elements_v2):
+  [template header with rebuilt thread table][u16 N][N elements]
+  [16 zero bytes + 3N rows (object_id, item, 1), item order 0,2,1][template PEC]
+
+Usage::
+
+    python build_v9_regions.py \
+        --svg design_editable.svg --regions regions.json \
+        --template tutorial_6-autopunch.pes --out regions.pes
+
+    # subset / escape hatches
+    python build_v9_regions.py ... --limit 3 --max-points 400 --place abs
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import struct
+import sys
+from collections import Counter
+from pathlib import Path
+
+REPO = Path('/root/dsh coding/pet-embroidery-mcp/tools/pes-objects')
+sys.path.insert(0, str(REPO / 're2'))
+sys.path.insert(0, str(REPO / 're5'))
+sys.path.insert(0, str(REPO / 're8'))
+import split_elements as se          # noqa: E402
+import split_elements_v2 as se2      # noqa: E402
+import color_map as cm               # noqa: E402
+import region_geometry as rg         # noqa: E402
+
+HEADER_LEN = 0x142
+COUNT_OFF = 0x142
+GROUP_LEN = 14
+NEW_TAG = 0xFFFF
+REF_TAG = 0x8001
+RECT1_OFF = 0x000
+RECT2_OFF = 0x008
+AFF_OFF = 0x010
+COLOR_OFF = 0x02E
+DENSITY_OFF = 0x064
+ANGLE_OFF = 0x076
+CNT1_OFF = 0x12E
+CNT2_OFF = 0x13A
+
+
+def u16(d, off):
+    return struct.unpack_from('<H', d, off)[0]
+
+
+# ---------------------------------------------------------------- template
+def _points(d, body_off, n):
+    pts = []
+    p = body_off + HEADER_LEN + 2
+    for _ in range(n):
+        pts.append(struct.unpack_from('<6hH', d, p))
+        p += GROUP_LEN
+    return pts
+
+
+def _closure_ratio(pts):
+    """first->last distance divided by the polyline length (0 == ring closed)."""
+    if len(pts) < 3:
+        return 9.9
+    def seg(a, b):
+        return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+    length = sum(seg(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
+    if length <= 0:
+        return 9.9
+    return seg(pts[0], pts[-1]) / length
+
+
+def _signed_area(pts):
+    s = 0.0
+    for i in range(len(pts)):
+        x0, y0 = pts[i][0], pts[i][1]
+        x1, y1 = pts[(i + 1) % len(pts)][0], pts[(i + 1) % len(pts)][1]
+        s += x0 * y1 - x1 * y0
+    return s / 2.0
+
+
+def parse_any(path):
+    """Parse with re2 (fixed formulas) and fall back to split_elements_v2."""
+    try:
+        p = se.parse(path)
+        elems = [(e['tag_off'], e['body_off'], e['body_len'], e['kind'], e['cls'])
+                 for e in p['elems']]
+        return dict(data=p['data'], elems=elems, count=p['count'],
+                    table_start=p['table_start'], pec=p['pec'],
+                    residual=p['residual'], tail_end=p['tail_end'],
+                    classes=p['classes'], parser='re2')
+    except Exception as exc1:
+        try:
+            q = se2.parse(path)
+        except Exception as exc2:
+            raise SystemExit('模板既不能被 re2 也不能被 v2 解析: %s / %s' % (exc1, exc2))
+        end = q['elems'][-1][1] + q['elems'][-1][2]
+        return dict(data=q['data'], elems=q['elems'], count=q['count'],
+                    table_start=q['table_start'], pec=q['pec'],
+                    residual=(end, q['table_start']), tail_end=end,
+                    classes=q['classes'], parser='v2')
+
+
+def load_template(path, cls, elem_index=None, min_points=8):
+    """Return the cloned attribute header + the facts reverse-engineered from it."""
+    p = parse_any(path)
+    d = p['data']
+    cands = []
+    for idx, (tag_off, body_off, blen, kind, name) in enumerate(p['elems']):
+        if name != cls:
+            continue
+        n = u16(d, body_off + COUNT_OFF)
+        if HEADER_LEN + 2 + GROUP_LEN * n > blen:
+            continue
+        pts = _points(d, body_off, n)
+        flags = sorted(set(q[6] for q in pts))
+        cands.append(dict(index=idx, body_off=body_off, n=n, pts=pts, flags=flags,
+                          f02a=u16(d, body_off + 0x02A),
+                          f074=u16(d, body_off + 0x074),
+                          f066=u16(d, body_off + 0x066),
+                          closure=_closure_ratio(pts), area=_signed_area(pts)))
+    if not cands:
+        raise SystemExit('模板 %s 里没有 %s 元素' % (path, cls))
+
+    if elem_index is not None:
+        chosen = [c for c in cands if c['index'] == elem_index]
+        if not chosen:
+            raise SystemExit('模板里第 %d 个元素不是 %s（同族元素: %s）'
+                             % (elem_index, cls, [c['index'] for c in cands]))
+        fill = chosen[0]
+        why = 'explicit --template-elem'
+    else:
+        pool = [c for c in cands
+                if c['flags'] == [0] and c['closure'] < 0.15 and c['n'] >= min_points]
+        if not pool:
+            raise SystemExit(
+                '模板 %s 里找不到「闭合填充」%s（判据: 点 flag 全 0 + 首末闭合率<0.15 + n>=%d）。\n'
+                '候选: %s' % (path, cls, min_points,
+                              ', '.join('e%d n=%d flags=%s 2a=%d 74=%d clo=%.3f'
+                                        % (c['index'], c['n'], c['flags'], c['f02a'],
+                                           c['f074'], c['closure'])
+                                        for c in cands[:12])))
+        # +0x074 == 2 是语料里唯一的榻榻米填充标记（其余闭合对象是 1）；
+        # +0x02A == 1 是闭合标记；最后按点数取大。
+        fill = max(pool, key=lambda c: (c['f074'] == 2, c['f02a'] == 1, c['n']))
+        why = ('auto: flags==[0], closure<0.15, +0x074=%d, +0x02A=%d, n=%d'
+               % (fill['f074'], fill['f02a'], fill['n']))
+
+    b = fill['body_off']
+    attr = bytes(d[b:b + HEADER_LEN])
+    n = fill['n']
+    delta1 = n - u16(attr, CNT1_OFF)
+    delta2 = n - u16(attr, CNT2_OFF)
+    if not (0 <= delta1 <= 8 and 0 <= delta2 <= 8):
+        raise SystemExit('模板派生计数反推失败: n=%d 0x12E=%d 0x13A=%d'
+                         % (n, u16(attr, CNT1_OFF), u16(attr, CNT2_OFF)))
+    r1 = struct.unpack_from('<4h', attr, RECT1_OFF)
+    r2 = struct.unpack_from('<4h', attr, RECT2_OFF)
+    margin = (r1[0] - r2[0], r1[1] - r2[1], r2[2] - r1[2], r2[3] - r1[3])
+    aff = struct.unpack_from('<6f', attr, AFF_OFF)
+    flags = [q[6] for q in fill['pts']]
+
+    # target page box: union of every shape rect2 in the template
+    boxes = []
+    for idx, (tag_off, body_off, blen, kind, name) in enumerate(p['elems']):
+        if name != cls:
+            continue
+        rr = struct.unpack_from('<4h', d, body_off + RECT2_OFF)
+        if rr[2] > rr[0] and rr[3] > rr[1]:
+            boxes.append(rr)
+    box = (min(b[0] for b in boxes), min(b[1] for b in boxes),
+           max(b[2] for b in boxes), max(b[3] for b in boxes)) if boxes else None
+
+    return dict(path=str(path), parser=p['parser'], index=fill['index'],
+                why=why, n=n, attr=attr, delta1=delta1, delta2=delta2,
+                margin=margin, aff=aff, point_flags=flags,
+                area=fill['area'], closure=fill['closure'],
+                template_box=box, data=d, header_len=p['elems'][0][0] - 2,
+                pec=bytes(d[p['pec']:]), pec_off=p['pec'],
+                all_flags=sorted(set(q[6] for c in cands for q in c['pts'])))
+
+
+# ---------------------------------------------------------------- header
+def rebake_header(meta, colors):
+    """Rebuild the header thread table so colour i is exactly colors[i]."""
+    d = meta['data']
+    try:
+        t = cm.parse_thread_table(d)
+    except ValueError:
+        raise SystemExit(
+            '模板 %s 的 PES 头里没有 re5 口径的线程表（#PES0090 线程记录），'
+            '换一个含线程表的样本（如 tutorial_6-autopunch.pes）' % meta['path'])
+    header_len = meta['header_len']
+    if t['end'] != header_len:
+        raise SystemExit('模板线程表止于 0x%X，对象数起点在 0x%X' % (t['end'], header_len))
+    recs = [cm.make_record('%03d' % (800 + i), colors[i].lstrip('#').upper(),
+                           'C%d' % (i + 1)) for i in range(len(colors))]
+    blob = b''.join(recs)
+    header = bytes(d[:t['count_off']]) + struct.pack('<H', len(colors)) + blob
+    # 头长可以变（记录数变了），但线程表必须正好止于对象数 u16 之前
+    probe = cm.parse_thread_table(header + b'\x00\x00')
+    if probe['end'] != len(header) or probe['count'] != len(colors):
+        raise SystemExit('重烤线程表失败: end=0x%X len=0x%X count=%d'
+                         % (probe['end'], len(header), probe['count']))
+    return header, t
+
+
+# ---------------------------------------------------------------- subpaths
+def _split_subpaths(d):
+    """Split an M/L/Z path into contour lists (absolute coordinates only)."""
+    import re
+    toks = re.findall(r'[MLZmlz]|-?\d+(?:\.\d+)?', d or '')
+    out = []
+    cur = []
+    nums = []
+    for tok in toks:
+        if tok in 'MLml':
+            if len(nums) >= 2:
+                cur.append((nums[-2], nums[-1]))
+            nums = []
+            if tok in 'Mm' and cur:
+                out.append(cur)
+                cur = []
+        elif tok in 'Zz':
+            if cur:
+                out.append(cur)
+                cur = []
+            nums = []
+        else:
+            nums.append(float(tok))
+            if len(nums) == 2:
+                cur.append((nums[0], nums[1]))
+                nums = []
+    if cur:
+        out.append(cur)
+    return [c for c in out if len(c) >= 3]
+
+
+def load_subpaths(svg_path):
+    """Return {region_id: [contour, ...]} for every <path> with region-id."""
+    import xml.etree.ElementTree as ET
+    res = {}
+    for el in ET.parse(svg_path).iter():
+        if not el.tag.endswith('path'):
+            continue
+        rid = None
+        for k, v in el.attrib.items():
+            if k.endswith('region-id'):
+                rid = v
+        if not rid:
+            continue
+        contours = _split_subpaths(el.get('d', ''))
+        if contours:
+            res[rid] = contours
+    return res
+
+
+# ---------------------------------------------------------------- points
+def _dp(points, tol):
+    """Douglas-Peucker, iterative (same algorithm as re4/design_lib)."""
+    if len(points) < 3:
+        return list(points)
+    keep = [False] * len(points)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(points) - 1)]
+    t2 = tol * tol
+    while stack:
+        a, b = stack.pop()
+        if b <= a + 1:
+            continue
+        x1, y1 = points[a]
+        x2, y2 = points[b]
+        dx, dy = x2 - x1, y2 - y1
+        l2 = dx * dx + dy * dy
+        imax, dmax = -1, -1.0
+        for i in range(a + 1, b):
+            px, py = points[i]
+            if l2 <= 1e-12:
+                dd = (px - x1) ** 2 + (py - y1) ** 2
+            else:
+                tt = ((px - x1) * dx + (py - y1) * dy) / l2
+                tt = 0.0 if tt < 0 else (1.0 if tt > 1 else tt)
+                qx, qy = x1 + tt * dx, y1 + tt * dy
+                dd = (px - qx) ** 2 + (py - qy) ** 2
+            if dd > dmax:
+                dmax, imax = dd, i
+        if imax >= 0 and dmax > t2:
+            keep[imax] = True
+            stack.append((a, imax))
+            stack.append((imax, b))
+    return [p for p, k in zip(points, keep) if k]
+
+
+def _uniform(points, n):
+    if n >= len(points):
+        return list(points)
+    if n <= 1:
+        return [points[0]]
+    step = (len(points) - 1) / float(n - 1)
+    return [points[int(round(i * step))] for i in range(n)]
+
+
+def thin(points, max_points):
+    """Reduce a polygon to <= max_points vertices (DP first, then uniform)."""
+    if len(points) <= max_points:
+        return list(points)
+    lo, hi = 0.0, 400.0
+    best = None
+    for _ in range(24):
+        mid = (lo + hi) / 2.0
+        s = _dp(points, mid)
+        if len(s) <= max_points:
+            best = s
+            hi = mid
+        else:
+            lo = mid
+    if best is None:
+        best = _dp(points, hi)
+    if len(best) > max_points:
+        best = _uniform(best, max_points)
+    return best
+
+
+# ---------------------------------------------------------------- element
+def build_element(first, meta, pts, color_id, density, angle, offset,
+                  place, close_point, cls):
+    if first:
+        head = struct.pack('<HHH', NEW_TAG, 0, len(cls)) + cls.encode('ascii')
+    else:
+        head = struct.pack('<H', REF_TAG)
+    body = bytearray(meta['attr'])
+    ox, oy = (offset if place == 'affine' else (0, 0))
+    xs = [x + ox for x, y in pts]
+    ys = [y + oy for x, y in pts]
+    r1 = (min(xs), min(ys), max(xs), max(ys))
+    m = meta['margin']
+    r2 = (r1[0] - m[0], r1[1] - m[1], r1[2] + m[2], r1[3] + m[3])
+    struct.pack_into('<8h', body, RECT1_OFF, *(r1 + r2))
+    a = meta['aff']
+    struct.pack_into('<6f', body, AFF_OFF, a[0], a[1], a[2], a[3], float(ox), float(oy))
+    struct.pack_into('<H', body, COLOR_OFF, color_id)
+    struct.pack_into('<H', body, DENSITY_OFF, density & 0xFFFF)
+    struct.pack_into('<H', body, ANGLE_OFF, angle & 0xFFFF)
+    n = len(pts) + (1 if close_point else 0)
+    struct.pack_into('<H', body, CNT1_OFF, (n - meta['delta1']) & 0xFFFF)
+    struct.pack_into('<H', body, CNT2_OFF, (n - meta['delta2']) & 0xFFFF)
+    body += struct.pack('<H', n)
+    fl = meta['point_flags'][0]
+    for x, y in pts:
+        body += struct.pack('<6hH', x, y, 0, 0, 0, 0, fl)
+    if close_point:
+        body += struct.pack('<6hH', pts[0][0], pts[0][1], 0, 0, 0, 0, fl)
+    return head + bytes(body), r1
+
+
+def build_tail(nobj):
+    out = bytearray(16)
+    for i in range(nobj):
+        for item in (0, 2, 1):
+            out += struct.pack('<III', i, item, 1)
+    return bytes(out)
+
+
+# ---------------------------------------------------------------- self check
+def selfcheck(path, ns, colors, cids, meta, cls):
+    ok = True
+    rep = []
+
+    def chk(cond, label, detail=''):
+        nonlocal ok
+        ok = ok and bool(cond)
+        rep.append('  [%s] %s%s' % ('OK' if cond else 'FAIL', label,
+                                    ('  ' + detail) if detail else ''))
+    try:
+        p = parse_any(path)
+    except SystemExit as exc:
+        return False, ['  [FAIL] 复解析失败: %s' % exc]
+    d = p['data']
+    n = len(ns)
+    chk(p['count'] == n, 'count == %d' % n, '实际 %d' % p['count'])
+    chk(len(p['elems']) == n, '元素数 == %d' % n, '实际 %d' % len(p['elems']))
+    chk(all(e[4] == cls for e in p['elems']), '全部元素类 = ' + cls)
+    bad = []
+    for i, e in enumerate(p['elems']):
+        want = HEADER_LEN + 2 + GROUP_LEN * ns[i]
+        if e[2] != want:
+            bad.append('e%d len=%d(want %d)' % (i, e[2], want))
+    chk(not bad, '体长 == 0x142+2+14n', '; '.join(bad[:5]))
+    badc = []
+    for i, e in enumerate(p['elems']):
+        for off, delta in ((CNT1_OFF, meta['delta1']), (CNT2_OFF, meta['delta2'])):
+            got = u16(d, e[1] + off)
+            want = (ns[i] - delta) & 0xFFFF
+            if got != want:
+                badc.append('e%d@0x%X=%d(want %d)' % (i, off, got, want))
+    chk(not badc, '派生计数 0x12E/0x13A == n-%d / n-%d' % (meta['delta1'], meta['delta2']),
+        '; '.join(badc[:5]))
+    badk = []
+    for i, e in enumerate(p['elems']):
+        got = u16(d, e[1] + COLOR_OFF)
+        if got != cids[i]:
+            badk.append('e%d=%d(want %d)' % (i, got, cids[i]))
+    chk(not badk, '元素线色 +0x2E == 线程表下标', '; '.join(badk[:5]))
+    a, b = p['residual']
+    chk(b - a == 16 + 24 * n, '残块 == 16+24N', '%d (want %d)' % (b - a, 16 + 24 * n))
+    chk(p['tail_end'] + (b - a) == p['table_start'], '末元素+残块 == 对象表起点')
+    chk(p['table_start'] == p['pec'] - 12 * n, '对象表起点 == PEC-12N',
+        '0x%X vs 0x%X' % (p['table_start'], p['pec'] - 12 * n))
+    rows_ok = True
+    rb = p['tail_end'] + 16
+    for i in range(n):
+        for k, item in enumerate((0, 2, 1)):
+            if struct.unpack_from('<III', d, rb + 12 * (3 * i + k)) != (i, item, 1):
+                rows_ok = False
+    chk(rows_ok, '对象表 == N*3 行 (id, 0/2/1, 1)')
+    try:
+        q = se2.parse(path)
+        blob = bytearray(d[:q['section_start']])
+        blob += struct.pack('<H', q['count'])
+        for (tag_off, body_off, L, kind, key) in q['elems']:
+            blob += d[tag_off:body_off + L]
+        end = q['elems'][-1][1] + q['elems'][-1][2]
+        blob += d[end:q['table_start']]
+        blob += d[q['table_start']:]
+        same = bytes(blob) == d
+    except Exception as exc:
+        same = False
+        rep.append('  [FAIL] split_elements_v2 切分失败: %s' % exc)
+    chk(same, 'split_elements_v2 逐字节拼回一致', '%d B' % len(d))
+    pec_field = struct.unpack_from('<I', d, 8)[0]
+    chk(pec_field == p['pec'] and pec_field < len(d), '头部 +0x08 PEC 偏移自洽',
+        '0x%X / %d B' % (pec_field, len(d)))
+    try:
+        t = cm.parse_thread_table(d)
+        got = ['#%s' % r['rgb'].hex().upper() for r in t['recs']]
+        chk(got == ['#' + c.lstrip('#').upper() for c in colors],
+            '线程表 == %d 个区域颜色' % len(colors))
+    except Exception as exc:
+        chk(False, '线程表可解析', str(exc))
+    return ok, rep
+
+
+# ---------------------------------------------------------------- main
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description='Stage-3 colour regions -> PES v9 native filled CEmbLine objects')
+    ap.add_argument('--svg', required=True, help='design_editable.svg')
+    ap.add_argument('--regions', default=None, help='regions.json（缺省=svg 同目录）')
+    ap.add_argument('--template', required=True, help='含闭合填充 CEmbLine 的官方样本')
+    ap.add_argument('--out', required=True, help='输出 .pes')
+    ap.add_argument('--template-fill-class', default='CEmbLine')
+    ap.add_argument('--template-elem', type=int, default=None,
+                    help='显式指定模板元素序号（缺省自动挑）')
+    ap.add_argument('--max-points', type=int, default=400,
+                    help='单区域点数上限（缺省 400；抽稀目标 200~400）')
+    ap.add_argument('--place', default='affine', choices=('affine', 'abs'),
+                    help='affine = 局部点 + m4/m5 平移（缺省）/ abs = 绝对点')
+    ap.add_argument('--offset', default=None,
+                    help='页面平移 mm "dx,dy"；缺省=设计居中到模板对象框')
+    ap.add_argument('--limit', type=int, default=0, help='只生成前 N 个区域（调试）')
+    ap.add_argument('--close-point', action='store_true',
+                    help='末点重复首点（模板闭合样本并不重复，缺省不重复）')
+    ap.add_argument('--split-subpaths', action='store_true',
+                    help='多子路径区域拆成多个元素（每条轮廓一个；1 区域 = 1 元素时关）')
+    ap.add_argument('--report', default=None, help='写出逐区域 JSON 报告')
+    ap.add_argument('--quiet', action='store_true')
+    a = ap.parse_args(argv)
+
+    meta = load_template(a.template, a.template_fill_class, a.template_elem)
+    regions = rg.load_regions(a.svg, a.regions)
+    fills = [r for r in regions if r.is_fill]
+    if a.limit:
+        fills = fills[:a.limit]
+    if not fills:
+        raise SystemExit('没有 fill 区域可写')
+
+    # 颜色唯一化（按出现顺序），线程表按此重建
+    colors = []
+    for r in fills:
+        c = r.thread_hex.upper()
+        if c not in colors:
+            colors.append(c)
+    cid_of = {c: i for i, c in enumerate(colors)}
+
+    header, tmeta = rebake_header(meta, colors)
+
+    # 平移：把设计 bbox 中心对到模板对象框中心
+    allx = [p[0] for r in fills for p in r.points]
+    ally = [p[1] for r in fills for p in r.points]
+    dbox = (min(allx) * 10.0, min(ally) * 10.0, max(allx) * 10.0, max(ally) * 10.0)
+    if a.offset:
+        dx, dy = [float(v) for v in a.offset.split(',')]
+        tx, ty = int(round(dx * 10)), int(round(dy * 10))
+    elif meta['template_box']:
+        b = meta['template_box']
+        tx = int(round((b[0] + b[2]) / 2.0 - (dbox[0] + dbox[2]) / 2.0))
+        ty = int(round((b[1] + b[3]) / 2.0 - (dbox[1] + dbox[3]) / 2.0))
+    else:
+        tx = ty = 0
+
+    # 工作单元：缺省 1 区域 = 1 元素；--split-subpaths 时 1 轮廓 = 1 元素
+    work = []
+    if a.split_subpaths:
+        subs = load_subpaths(a.svg)
+        for r in fills:
+            for si, contour in enumerate(subs.get(r.region_id) or [r.points]):
+                work.append((r, contour, si))
+    else:
+        work = [(r, None, 0) for r in fills]
+
+    out = bytearray(header)
+    out += struct.pack('<H', len(work))
+    ns, cids, per_region = [], [], []
+    for i, (r, contour, si) in enumerate(work):
+        pts = [(int(round(x * 10)), int(round(y * 10)))
+               for x, y in (contour if contour is not None else r.points)]
+        if pts[0] == pts[-1] and len(pts) > 3:
+            pts = pts[:-1]          # SVG 常把首点重复一次；点流不需要
+        pts = thin(pts, a.max_points)
+        density = int(round(10.0 / r.density_mm)) if r.density_mm > 0 else 45
+        angle = int(round(r.angle_deg)) % 360
+        cid = cid_of[r.thread_hex.upper()]
+        el, box = build_element(i == 0, meta, pts, cid, density, angle,
+                                (tx, ty), a.place, a.close_point,
+                                a.template_fill_class)
+        out += el
+        # 体长公式自洽（体 = 0x142 + 2 + 14n）
+        npts = len(pts) + (1 if a.close_point else 0)
+        want = 0x144 + GROUP_LEN * npts   # 0x142 头 + u16 n
+        got = len(el) - (6 + len(a.template_fill_class) if i == 0 else 2)
+        if got != want:
+            raise SystemExit('元素 %d 体长 %d != 公式 %d' % (i, got, want))
+        ns.append(npts)
+        cids.append(cid)
+        per_region.append(dict(i=i, region_id=r.region_id, subpath=si, role=r.role,
+                               color=r.thread_hex, thread=cid, n=npts,
+                               density_field=density, angle_field=angle,
+                               bbox_design=list(box)))
+    out += build_tail(len(work))
+    pec_off = len(out)
+    out += meta['pec']
+    struct.pack_into('<I', out, 8, pec_off)
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(a.out).write_bytes(bytes(out))
+
+    ok, rep = selfcheck(a.out, ns, colors, cids, meta, a.template_fill_class)
+
+    if not a.quiet:
+        print('模板      : %s  (元素 #%d, %s, delta=%d/%d)'
+              % (Path(a.template).name, meta['index'], meta['why'],
+                 meta['delta1'], meta['delta2']))
+        print('模板判据  : flags=%s  closure=%.3f  rect1=%s margin=%s aff=%s'
+              % (meta['point_flags'][:3], meta['closure'],
+                 list(struct.unpack_from('<4h', meta['attr'], 0)), meta['margin'],
+                 tuple(round(v, 2) for v in meta['aff'])))
+        print('源 SVG    : %s' % a.svg)
+        print('区域      : %d fill / %d 总数（角色 %s） -> 元素 %d（%s）'
+              % (len(fills), len(regions), dict(Counter(r.role for r in regions)),
+                 len(work), '每子路径一个' if a.split_subpaths else '每区域一个'))
+        print('颜色      : %d 种 %s' % (len(colors), colors))
+        print('平移      : (%d, %d) 0.1mm = (%.1f, %.1f) mm' % (tx, ty, tx / 10.0, ty / 10.0))
+        print('输出      : %s  (%d B, count=%d, PEC=0x%X)'
+              % (a.out, len(out), len(work), pec_off))
+        print('点数      : min %d / max %d / sum %d' % (min(ns), max(ns), sum(ns)))
+        print('')
+        print('  #   region_id                  role            color    thr  n    bbox (mm)')
+        for row in per_region[:12]:
+            b = row['bbox_design']
+            print('  %-3d %-27s %-15s %-8s %-4d %-4d %.1f..%.1f x %.1f..%.1f'
+                  % (row['i'], row['region_id'][:27], row['role'], row['color'],
+                     row['thread'], row['n'], b[0] / 10.0, b[2] / 10.0,
+                     b[1] / 10.0, b[3] / 10.0))
+        if len(per_region) > 12:
+            print('  ... 共 %d 个区域' % len(per_region))
+        print('')
+        print('自检:')
+        for line in rep:
+            print(line)
+    print('SELFCHECK %s  (count=%d elems=%d points=%d)'
+          % ('PASS' if ok else 'FAIL', len(work), len(work), sum(ns)))
+
+    if a.report:
+        Path(a.report).write_text(json.dumps(dict(
+            template=dict(path=str(a.template), index=meta['index'], why=meta['why'],
+                          n=meta['n'], delta=[meta['delta1'], meta['delta2']],
+                          margin=list(meta['margin']), aff=list(meta['aff']),
+                          box=meta['template_box'], flags=meta['point_flags'][:1]),
+            svg=str(a.svg), out=str(a.out), count=len(work), regions_fill=len(fills),
+            offset=[tx, ty], colors=colors, regions=per_region,
+            points=ns, out_bytes=len(out), pec_off=pec_off), indent=1),
+            encoding='utf-8')
+        print('report    : %s' % a.report)
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
