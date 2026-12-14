@@ -41,7 +41,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path('/root/dsh coding/pet-embroidery-mcp/tools/pes-objects')
 sys.path.insert(0, str(REPO / 're2'))
 sys.path.insert(0, str(REPO / 're5'))
 sys.path.insert(0, str(REPO / 're8'))
@@ -139,7 +139,6 @@ def load_template(path, cls, elem_index=None, min_points=8):
                           f02a=u16(d, body_off + 0x02A),
                           f074=u16(d, body_off + 0x074),
                           f066=u16(d, body_off + 0x066),
-                          f02c=u16(d, body_off + 0x02C),
                           closure=_closure_ratio(pts), area=_signed_area(pts)))
     if not cands:
         raise SystemExit('模板 %s 里没有 %s 元素' % (path, cls))
@@ -152,12 +151,8 @@ def load_template(path, cls, elem_index=None, min_points=8):
         fill = chosen[0]
         why = 'explicit --template-elem'
     else:
-        # 真实填充对象的点 flag 是 0x11 / 0x19；flag 全 0 的是 auto-punch 的勾边
-        # 路径，用它会把每个区域都缝成线迹而不是榻榻米填充。
         pool = [c for c in cands
-                if c['flags'] and set(c['flags']) <= {17, 25}
-                and c['f02a'] == 0 and c['f02c'] == 1
-                and c['closure'] < 0.15 and c['n'] >= min_points]
+                if c['flags'] == [0] and c['closure'] < 0.15 and c['n'] >= min_points]
         if not pool:
             raise SystemExit(
                 '模板 %s 里找不到「闭合填充」%s（判据: 点 flag 全 0 + 首末闭合率<0.15 + n>=%d）。\n'
@@ -168,16 +163,16 @@ def load_template(path, cls, elem_index=None, min_points=8):
                                         for c in cands[:12])))
         # +0x074 == 2 是语料里唯一的榻榻米填充标记（其余闭合对象是 1）；
         # +0x02A == 1 是闭合标记；最后按点数取大。
-        fill = max(pool, key=lambda c: (c['n'], abs(c['area'])))
-        why = ('auto: flags in {17,25}, +0x02A=%d, +0x02C=%d, n=%d'
-               % (fill['f02a'], fill['f02c'], fill['n']))
+        fill = max(pool, key=lambda c: (c['f074'] == 2, c['f02a'] == 1, c['n']))
+        why = ('auto: flags==[0], closure<0.15, +0x074=%d, +0x02A=%d, n=%d'
+               % (fill['f074'], fill['f02a'], fill['n']))
 
     b = fill['body_off']
     attr = bytes(d[b:b + HEADER_LEN])
     n = fill['n']
     delta1 = n - u16(attr, CNT1_OFF)
     delta2 = n - u16(attr, CNT2_OFF)
-    if not (0 <= delta1 <= 8 and 0 <= delta2 <= n):
+    if not (0 <= delta1 <= 8 and 0 <= delta2 <= 8):
         raise SystemExit('模板派生计数反推失败: n=%d 0x12E=%d 0x13A=%d'
                          % (n, u16(attr, CNT1_OFF), u16(attr, CNT2_OFF)))
     r1 = struct.unpack_from('<4h', attr, RECT1_OFF)
@@ -262,77 +257,7 @@ def _split_subpaths(d):
     return [c for c in out if len(c) >= 3]
 
 
-def _poly_area_abs(pts):
-    return abs(_signed_area(pts))
-
-
-def _point_in_poly(pt, poly):
-    """Ray-casting point-in-polygon test for filtering interior hole subpaths."""
-    x, y = pt
-    inside = False
-    n = len(poly)
-    j = n - 1
-    for i in range(n):
-        xi, yi = poly[i]
-        xj, yj = poly[j]
-        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-12) + xi):
-            inside = not inside
-        j = i
-    return inside
-
-
-def _filter_outer_subpaths(contours):
-    """Drop interior hole rings contained inside a larger contour of the same path.
-
-    Stage 3 SVGs use fill-rule="evenodd" where a path contains an outer ring
-    followed by hole rings; turning hole rings into filled CEmbLine objects
-    would paint solid parent-coloured patches back over the cut-out holes.
-    """
-    if len(contours) <= 1:
-        return contours
-    areas = [_poly_area_abs(c) for c in contours]
-    kept = []
-    for i, c in enumerate(contours):
-        is_hole = False
-        probe = c[0]
-        for j, other in enumerate(contours):
-            if i == j or areas[j] <= areas[i]:
-                continue
-            if _point_in_poly(probe, other):
-                is_hole = True
-                break
-        if not is_hole:
-            kept.append(c)
-    return kept or [contours[max(range(len(contours)), key=lambda i: areas[i])]]
-
-
-def _clean_int_ring(pts, min_pts):
-    """Deduplicate consecutive integer vertices and pad tiny polygons above delta."""
-    dedup = []
-    for p in pts:
-        if not dedup or dedup[-1] != p:
-            dedup.append(p)
-    if len(dedup) > 1 and dedup[0] == dedup[-1]:
-        dedup.pop()
-    if len(dedup) < 3 or _poly_area_abs(dedup) < 1e-6:
-        return []
-    if len(dedup) >= min_pts:
-        return dedup
-    # Subdivide closed ring edges linearly so n - delta stays safely positive.
-    segs = len(dedup)
-    out = []
-    for i in range(min_pts):
-        t = i * segs / float(min_pts)
-        idx = int(t) % segs
-        nxt = (idx + 1) % segs
-        frac = t - int(t)
-        x0, y0 = dedup[idx]
-        x1, y1 = dedup[nxt]
-        out.append((int(round(x0 + (x1 - x0) * frac)), int(round(y0 + (y1 - y0) * frac))))
-    return out
-
-
-def load_subpaths(svg_path, *, keep_holes=False):
+def load_subpaths(svg_path):
     """Return {region_id: [contour, ...]} for every <path> with region-id."""
     import xml.etree.ElementTree as ET
     res = {}
@@ -347,7 +272,7 @@ def load_subpaths(svg_path, *, keep_holes=False):
             continue
         contours = _split_subpaths(el.get('d', ''))
         if contours:
-            res[rid] = contours if keep_holes else _filter_outer_subpaths(contours)
+            res[rid] = contours
     return res
 
 
@@ -557,9 +482,7 @@ def main(argv=None):
     ap.add_argument('--close-point', action='store_true',
                     help='末点重复首点（模板闭合样本并不重复，缺省不重复）')
     ap.add_argument('--split-subpaths', action='store_true',
-                    help='多子路径区域拆成多个元素（默认自动过滤内洞环，只保留外轮廓）')
-    ap.add_argument('--keep-holes', action='store_true',
-                    help='配合 --split-subpaths 使用：保留内洞子路径不剔除')
+                    help='多子路径区域拆成多个元素（每条轮廓一个；1 区域 = 1 元素时关）')
     ap.add_argument('--report', default=None, help='写出逐区域 JSON 报告')
     ap.add_argument('--quiet', action='store_true')
     a = ap.parse_args(argv)
@@ -596,37 +519,25 @@ def main(argv=None):
     else:
         tx = ty = 0
 
-    # 工作单元：缺省 1 区域 = 1 元素；--split-subpaths 时 1 外轮廓 = 1 元素（默认过滤内洞环）
+    # 工作单元：缺省 1 区域 = 1 元素；--split-subpaths 时 1 轮廓 = 1 元素
     work = []
     if a.split_subpaths:
-        subs = load_subpaths(a.svg, keep_holes=a.keep_holes)
+        subs = load_subpaths(a.svg)
         for r in fills:
             for si, contour in enumerate(subs.get(r.region_id) or [r.points]):
                 work.append((r, contour, si))
     else:
         work = [(r, None, 0) for r in fills]
 
-    min_ring_pts = max(4, meta['delta1'] + 2, meta['delta2'] + 2)
-    cleaned_work = []
-    for (r, contour, si) in work:
-        raw_pts = [(int(round(x * 10)), int(round(y * 10)))
-                   for x, y in (contour if contour is not None else r.points)]
-        pts = _clean_int_ring(raw_pts, min_ring_pts)
-        if not pts:
-            continue
-        pts = thin(pts, a.max_points)
-        pts = _clean_int_ring(pts, min_ring_pts)
-        if not pts:
-            continue
-        cleaned_work.append((r, pts, si))
-    if not cleaned_work:
-        raise SystemExit('清理退化轮廓后没有可写区域')
-    work = cleaned_work
-
     out = bytearray(header)
     out += struct.pack('<H', len(work))
     ns, cids, per_region = [], [], []
-    for i, (r, pts, si) in enumerate(work):
+    for i, (r, contour, si) in enumerate(work):
+        pts = [(int(round(x * 10)), int(round(y * 10)))
+               for x, y in (contour if contour is not None else r.points)]
+        if pts[0] == pts[-1] and len(pts) > 3:
+            pts = pts[:-1]          # SVG 常把首点重复一次；点流不需要
+        pts = thin(pts, a.max_points)
         density = int(round(10.0 / r.density_mm)) if r.density_mm > 0 else 45
         angle = int(round(r.angle_deg)) % 360
         cid = cid_of[r.thread_hex.upper()]
