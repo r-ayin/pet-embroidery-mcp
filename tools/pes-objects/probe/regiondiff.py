@@ -11,4 +11,4 @@ print(f"region x{x0}-{x1} y{y0}-{y1}: changed={int(mask.sum())} ({mask.mean()*10
 ys, xs = np.where(mask)
 if len(xs):
     print(f"   change bbox within region: x {xs.min()+x0}..{xs.max()+x0} y {ys.min()+y0}..{ys.max()+y0}")
-cv2.imwrite("/root/zzwork/diffmask.png", (mask * 255).astype(np.uint8))
+cv2.imwrite("diffmask.png", (mask * 255).astype(np.uint8))

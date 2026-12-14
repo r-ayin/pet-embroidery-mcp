@@ -37,20 +37,21 @@
 """
 import argparse
 import struct
+import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "/root/zzwork/re2")
-sys.path.insert(0, "/root/zzwork/re3")
-sys.path.insert(0, "/root/zzwork/re4")
-sys.path.insert(0, "/root/zzwork/re5")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "re2"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "re3"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "re4"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "re5"))
 
 import design_lib as dl
 import split_elements as se
 import build_shape_pes as bsp
 import color_map as cm
 
-TEMPLATE = "/root/zzwork/re3/StemAndCandlewick_Sample.pes"
+TEMPLATE = os.environ.get("V9_TEMPLATE", "StemAndCandlewick_Sample.pes")
 HEADER_LEN = 0x142
 COUNT_OFF = 0x142
 GROUP_LEN = 14
