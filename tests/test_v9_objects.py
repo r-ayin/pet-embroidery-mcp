@@ -130,10 +130,19 @@ def test_generated_pes_carries_object_records(client: TestClient, photo_bytes: b
             if cls != "CEmbLine":
                 continue
             cid = _struct.unpack_from("<H", blob, body_off + 0x2E)[0]
+            fcid = _struct.unpack_from("<H", blob, body_off + 0x96)[0]
+            dens = _struct.unpack_from("<H", blob, body_off + 0x76)[0]
+            ang = _struct.unpack_from("<H", blob, body_off + 0x94)[0]
+            entry_seg = _struct.unpack_from("<H", blob, body_off + 0x134)[0]
             npts = _struct.unpack_from("<H", blob, body_off + 0x142)[0]
-            assert 0 <= cid < len(tt_hexes), f"OOB color index {cid} vs {len(tt_hexes)}"
-            assert tt_hexes[cid] in valid_hexes, f"object color {tt_hexes[cid]} not in {valid_hexes}"
+            assert 0 <= cid < len(tt_hexes), f"OOB outline color index {cid} vs {len(tt_hexes)}"
+            assert 0 <= fcid < len(tt_hexes), f"OOB fill color index {fcid} vs {len(tt_hexes)}"
+            assert tt_hexes[cid] in valid_hexes, f"outline color {tt_hexes[cid]} not in {valid_hexes}"
+            assert tt_hexes[fcid] in valid_hexes, f"fill color {tt_hexes[fcid]} not in {valid_hexes}"
             assert npts >= 4, f"degenerate polygon with only {npts} points"
+            assert entry_seg < npts, f"entry segment {entry_seg} >= npts {npts}"
+            assert 5 <= dens <= 100, f"unexpected fill density {dens}"
+            assert 0 <= ang < 360, f"unexpected fill angle {ang}"
 
 async def _mcp_export(settings, project_id: str, revision_id: str) -> dict:
     from app.mcp_server import create_mcp_server

@@ -9,15 +9,17 @@ Only the fields below are rewritten; everything else is inherited byte for
 byte, so unknown semantics (+0x066 stitch code, +0x072 underlay, +0x02A
 stroke switch, +0x094, ...) stay exactly as the sample wrote them.
 
-Rewritten per object:
+Rewritten per object (live-verified on PE-DESIGN NEXT 9.x):
   +0x000  8 x i16   RECT1 tight bbox / RECT2 grown by the template margin
   +0x010  6 x f32   affine m0..m3 = template, m4/m5 = global page translation
-  +0x02E  u16       thread-table index (0 based) of the region colour
-  +0x064  u16       round(10 / density_mm)     (4.5 lines/mm -> 45)
-  +0x076  u16       round(angle_deg) % 360
-  +0x12E  u16       n - delta1   (delta reverse-engineered from the template)
-  +0x13A  u16       n - delta2
-  +0x142  u16       n point groups, each 7 x i16 (x, y, h1x, h1y, h2x, h2y, flag)
+  +0x02E  u16       outline thread-table index (0 based)
+  +0x076  u16       fill density: round(10 / density_mm) (4.5 lines/mm -> 45)
+  +0x094  u16       fill direction angle: round(angle_deg) % 360 (degrees)
+  +0x096  u16       fill thread-table index (0 based)
+  +0x12E  u16+f32   end anchor (n - delta1, 1.0f)
+  +0x134  u16+f32   entry anchor (0, 0.0f) -- reset so template index never exceeds n
+  +0x13A  u16+f32   exit anchor (0, 0.0f for fill; n - delta2, 1.0f for outline)
+  +0x142  u16       n point groups, each 7 x i16 (x, y, x, y, x, y, flag)
 
 Container (same formula as re4/re6, verified by split_elements_v2):
   [template header with rebuilt thread table][u16 N][N elements]
@@ -41,7 +43,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-REPO = Path('/root/dsh coding/pet-embroidery-mcp/tools/pes-objects')
+REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 're2'))
 sys.path.insert(0, str(REPO / 're5'))
 sys.path.insert(0, str(REPO / 're8'))
@@ -59,9 +61,13 @@ RECT1_OFF = 0x000
 RECT2_OFF = 0x008
 AFF_OFF = 0x010
 COLOR_OFF = 0x02E
-DENSITY_OFF = 0x064
-ANGLE_OFF = 0x076
+FILL_DENSITY_OFF = 0x076
+FILL_ANGLE_OFF = 0x094
+FILL_COLOR_OFF = 0x096
+FILL_STITCH_LEN_OFF = 0x098
 CNT1_OFF = 0x12E
+CNT1_T_OFF = 0x130
+CNT_ENTRY_OFF = 0x134
 CNT2_OFF = 0x13A
 
 
@@ -137,6 +143,7 @@ def load_template(path, cls, elem_index=None, min_points=8):
         flags = sorted(set(q[6] for q in pts))
         cands.append(dict(index=idx, body_off=body_off, n=n, pts=pts, flags=flags,
                           f02a=u16(d, body_off + 0x02A),
+                          f02c=u16(d, body_off + 0x02C),
                           f074=u16(d, body_off + 0x074),
                           f066=u16(d, body_off + 0x066),
                           closure=_closure_ratio(pts), area=_signed_area(pts)))
@@ -151,30 +158,42 @@ def load_template(path, cls, elem_index=None, min_points=8):
         fill = chosen[0]
         why = 'explicit --template-elem'
     else:
+        # 真实榻榻米填充对象：+0x02A=0（无描边）、+0x02C=1（开启区域填充）、点 flag 为 0x11/0x19。
+        # flag 全 0 且 +0x02A=1, +0x02C=0 的元素（如 tutorial_6 e12）是勾边轮廓，不是面填充。
         pool = [c for c in cands
-                if c['flags'] == [0] and c['closure'] < 0.15 and c['n'] >= min_points]
+                if c['f02a'] == 0 and c['f02c'] == 1
+                and c['flags'] and set(c['flags']) <= {17, 25}
+                and c['closure'] < 0.25 and c['n'] >= min_points]
+        if not pool:
+            # 兜底：若样本只有闭合无描边填充元素（任意 flag），仍优先 +0x02A=0, +0x02C=1
+            pool = [c for c in cands
+                    if c['f02a'] == 0 and c['f02c'] == 1
+                    and c['closure'] < 0.25 and c['n'] >= min_points]
         if not pool:
             raise SystemExit(
-                '模板 %s 里找不到「闭合填充」%s（判据: 点 flag 全 0 + 首末闭合率<0.15 + n>=%d）。\n'
+                '模板 %s 里找不到「闭合填充」%s（判据: +0x02A=0, +0x02C=1, closure<0.25, n>=%d）。\n'
                 '候选: %s' % (path, cls, min_points,
-                              ', '.join('e%d n=%d flags=%s 2a=%d 74=%d clo=%.3f'
+                              ', '.join('e%d n=%d flags=%s 2a=%d 2c=%d 74=%d clo=%.3f'
                                         % (c['index'], c['n'], c['flags'], c['f02a'],
-                                           c['f074'], c['closure'])
+                                           c['f02c'], c['f074'], c['closure'])
                                         for c in cands[:12])))
-        # +0x074 == 2 是语料里唯一的榻榻米填充标记（其余闭合对象是 1）；
-        # +0x02A == 1 是闭合标记；最后按点数取大。
-        fill = max(pool, key=lambda c: (c['f074'] == 2, c['f02a'] == 1, c['n']))
-        why = ('auto: flags==[0], closure<0.15, +0x074=%d, +0x02A=%d, n=%d'
-               % (fill['f074'], fill['f02a'], fill['n']))
+        # 优先选 +0x13A == 0（入口段恒为 0）且点数多、面积大的真实面填充对象（如 e02）
+        fill = max(pool, key=lambda c: (u16(d, c['body_off'] + CNT2_OFF) == 0, c['n'], abs(c['area'])))
+        why = ('auto: +0x02A=%d, +0x02C=%d, flags=%s, n=%d'
+               % (fill['f02a'], fill['f02c'], fill['flags'], fill['n']))
 
     b = fill['body_off']
     attr = bytes(d[b:b + HEADER_LEN])
     n = fill['n']
-    delta1 = n - u16(attr, CNT1_OFF)
-    delta2 = n - u16(attr, CNT2_OFF)
-    if not (0 <= delta1 <= 8 and 0 <= delta2 <= 8):
+    raw_cnt1 = u16(attr, CNT1_OFF)
+    raw_cnt2 = u16(attr, CNT2_OFF)
+    delta1 = n - raw_cnt1
+    # 填充对象的 +0x13A（入口段索引）常恒为 0，不能按 n - delta2 反推（否则 n < 模板点数时会 u16 下溢）
+    cnt2_fixed_zero = (raw_cnt2 == 0)
+    delta2 = 0 if cnt2_fixed_zero else (n - raw_cnt2)
+    if not (0 <= delta1 <= 8 and (cnt2_fixed_zero or 0 <= delta2 <= 8)):
         raise SystemExit('模板派生计数反推失败: n=%d 0x12E=%d 0x13A=%d'
-                         % (n, u16(attr, CNT1_OFF), u16(attr, CNT2_OFF)))
+                         % (n, raw_cnt1, raw_cnt2))
     r1 = struct.unpack_from('<4h', attr, RECT1_OFF)
     r2 = struct.unpack_from('<4h', attr, RECT2_OFF)
     margin = (r1[0] - r2[0], r1[1] - r2[1], r2[2] - r1[2], r2[3] - r1[3])
@@ -194,6 +213,7 @@ def load_template(path, cls, elem_index=None, min_points=8):
 
     return dict(path=str(path), parser=p['parser'], index=fill['index'],
                 why=why, n=n, attr=attr, delta1=delta1, delta2=delta2,
+                cnt2_fixed_zero=cnt2_fixed_zero,
                 margin=margin, aff=aff, point_flags=flags,
                 area=fill['area'], closure=fill['closure'],
                 template_box=box, data=d, header_len=p['elems'][0][0] - 2,
@@ -257,7 +277,71 @@ def _split_subpaths(d):
     return [c for c in out if len(c) >= 3]
 
 
-def load_subpaths(svg_path):
+def _poly_area_abs(pts):
+    return abs(_signed_area(pts))
+
+
+def _point_in_poly(pt, poly):
+    """Ray-casting point-in-polygon test for filtering interior hole subpaths."""
+    x, y = pt
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _filter_outer_subpaths(contours):
+    """Drop interior hole rings contained inside a larger contour of the same path."""
+    if len(contours) <= 1:
+        return contours
+    areas = [_poly_area_abs(c) for c in contours]
+    kept = []
+    for i, c in enumerate(contours):
+        is_hole = False
+        probe = c[0]
+        for j, other in enumerate(contours):
+            if i == j or areas[j] <= areas[i]:
+                continue
+            if _point_in_poly(probe, other):
+                is_hole = True
+                break
+        if not is_hole:
+            kept.append(c)
+    return kept or [contours[max(range(len(contours)), key=lambda i: areas[i])]]
+
+
+def _clean_int_ring(pts, min_pts):
+    """Deduplicate consecutive integer vertices and pad tiny polygons above delta."""
+    dedup = []
+    for p in pts:
+        if not dedup or dedup[-1] != p:
+            dedup.append(p)
+    if len(dedup) > 1 and dedup[0] == dedup[-1]:
+        dedup.pop()
+    if len(dedup) < 3 or _poly_area_abs(dedup) < 1e-6:
+        return []
+    if len(dedup) >= min_pts:
+        return dedup
+    segs = len(dedup)
+    out = []
+    for i in range(min_pts):
+        t = i * segs / float(min_pts)
+        idx = int(t) % segs
+        nxt = (idx + 1) % segs
+        frac = t - int(t)
+        x0, y0 = dedup[idx]
+        x1, y1 = dedup[nxt]
+        out.append((int(round(x0 + (x1 - x0) * frac)), int(round(y0 + (y1 - y0) * frac))))
+    return out
+
+
+def load_subpaths(svg_path, *, keep_holes=False):
     """Return {region_id: [contour, ...]} for every <path> with region-id."""
     import xml.etree.ElementTree as ET
     res = {}
@@ -272,7 +356,7 @@ def load_subpaths(svg_path):
             continue
         contours = _split_subpaths(el.get('d', ''))
         if contours:
-            res[rid] = contours
+            res[rid] = contours if keep_holes else _filter_outer_subpaths(contours)
     return res
 
 
@@ -344,7 +428,7 @@ def thin(points, max_points):
 
 # ---------------------------------------------------------------- element
 def build_element(first, meta, pts, color_id, density, angle, offset,
-                  place, close_point, cls):
+                  place, close_point, cls, point_flag=None):
     if first:
         head = struct.pack('<HHH', NEW_TAG, 0, len(cls)) + cls.encode('ascii')
     else:
@@ -360,17 +444,28 @@ def build_element(first, meta, pts, color_id, density, angle, offset,
     a = meta['aff']
     struct.pack_into('<6f', body, AFF_OFF, a[0], a[1], a[2], a[3], float(ox), float(oy))
     struct.pack_into('<H', body, COLOR_OFF, color_id)
-    struct.pack_into('<H', body, DENSITY_OFF, density & 0xFFFF)
-    struct.pack_into('<H', body, ANGLE_OFF, angle & 0xFFFF)
+    struct.pack_into('<H', body, FILL_COLOR_OFF, color_id)
+    struct.pack_into('<H', body, FILL_DENSITY_OFF, density & 0xFFFF)
+    struct.pack_into('<H', body, FILL_ANGLE_OFF, angle & 0xFFFF)
     n = len(pts) + (1 if close_point else 0)
-    struct.pack_into('<H', body, CNT1_OFF, (n - meta['delta1']) & 0xFFFF)
-    struct.pack_into('<H', body, CNT2_OFF, (n - meta['delta2']) & 0xFFFF)
+    struct.pack_into('<Hf', body, CNT1_OFF, (n - meta['delta1']) & 0xFFFF, 1.0)
+    if meta.get('cnt2_fixed_zero'):
+        # Anchor pairs at +0x134 (entry) and +0x13A (exit): reset both segment indices
+        # to 0 so a template's entry index (e.g. e02's s1=18) never exceeds n on smaller polygons.
+        struct.pack_into('<Hf', body, CNT_ENTRY_OFF, 0, 0.0)
+        struct.pack_into('<Hf', body, CNT2_OFF, 0, 0.0)
+    else:
+        struct.pack_into('<Hf', body, CNT_ENTRY_OFF, 0, 0.0)
+        struct.pack_into('<Hf', body, CNT2_OFF, (n - meta['delta2']) & 0xFFFF, 1.0)
     body += struct.pack('<H', n)
-    fl = meta['point_flags'][0]
+    fl = meta['point_flags'][0] if point_flag is None else point_flag
+    # When fl has Bezier handle bits (0x11 / 0x19), set handles h1=h2=(x,y) so
+    # straight polygon edges stay exact instead of collapsing toward origin (0,0).
     for x, y in pts:
-        body += struct.pack('<6hH', x, y, 0, 0, 0, 0, fl)
+        body += struct.pack('<6hH', x, y, x, y, x, y, fl)
     if close_point:
-        body += struct.pack('<6hH', pts[0][0], pts[0][1], 0, 0, 0, 0, fl)
+        x0, y0 = pts[0]
+        body += struct.pack('<6hH', x0, y0, x0, y0, x0, y0, fl)
     return head + bytes(body), r1
 
 
@@ -409,19 +504,24 @@ def selfcheck(path, ns, colors, cids, meta, cls):
     chk(not bad, '体长 == 0x142+2+14n', '; '.join(bad[:5]))
     badc = []
     for i, e in enumerate(p['elems']):
-        for off, delta in ((CNT1_OFF, meta['delta1']), (CNT2_OFF, meta['delta2'])):
-            got = u16(d, e[1] + off)
-            want = (ns[i] - delta) & 0xFFFF
-            if got != want:
-                badc.append('e%d@0x%X=%d(want %d)' % (i, off, got, want))
-    chk(not badc, '派生计数 0x12E/0x13A == n-%d / n-%d' % (meta['delta1'], meta['delta2']),
+        got1 = u16(d, e[1] + CNT1_OFF)
+        want1 = (ns[i] - meta['delta1']) & 0xFFFF
+        if got1 != want1:
+            badc.append('e%d@0x%X=%d(want %d)' % (i, CNT1_OFF, got1, want1))
+        got2 = u16(d, e[1] + CNT2_OFF)
+        want2 = 0 if meta.get('cnt2_fixed_zero') else ((ns[i] - meta['delta2']) & 0xFFFF)
+        if got2 != want2:
+            badc.append('e%d@0x%X=%d(want %d)' % (i, CNT2_OFF, got2, want2))
+    chk(not badc, '派生计数 0x12E/0x13A == n-%d / %s'
+        % (meta['delta1'], '0(fixed)' if meta.get('cnt2_fixed_zero') else ('n-%d' % meta['delta2'])),
         '; '.join(badc[:5]))
     badk = []
     for i, e in enumerate(p['elems']):
         got = u16(d, e[1] + COLOR_OFF)
-        if got != cids[i]:
-            badk.append('e%d=%d(want %d)' % (i, got, cids[i]))
-    chk(not badk, '元素线色 +0x2E == 线程表下标', '; '.join(badk[:5]))
+        got_fill = u16(d, e[1] + FILL_COLOR_OFF)
+        if got != cids[i] or got_fill != cids[i]:
+            badk.append('e%d=+2E:%d/+96:%d(want %d)' % (i, got, got_fill, cids[i]))
+    chk(not badk, '元素线色 +0x2E / +0x96 == 线程表下标', '; '.join(badk[:5]))
     a, b = p['residual']
     chk(b - a == 16 + 24 * n, '残块 == 16+24N', '%d (want %d)' % (b - a, 16 + 24 * n))
     chk(p['tail_end'] + (b - a) == p['table_start'], '末元素+残块 == 对象表起点')
@@ -482,7 +582,11 @@ def main(argv=None):
     ap.add_argument('--close-point', action='store_true',
                     help='末点重复首点（模板闭合样本并不重复，缺省不重复）')
     ap.add_argument('--split-subpaths', action='store_true',
-                    help='多子路径区域拆成多个元素（每条轮廓一个；1 区域 = 1 元素时关）')
+                    help='多子路径区域拆成多个元素（默认自动过滤内洞环，只保留外轮廓）')
+    ap.add_argument('--keep-holes', action='store_true',
+                    help='配合 --split-subpaths 使用：保留内洞子路径不剔除')
+    ap.add_argument('--point-flag', type=int, default=None,
+                    help='覆盖点组 flag（缺省沿用模板首点 flag）')
     ap.add_argument('--report', default=None, help='写出逐区域 JSON 报告')
     ap.add_argument('--quiet', action='store_true')
     a = ap.parse_args(argv)
@@ -519,31 +623,43 @@ def main(argv=None):
     else:
         tx = ty = 0
 
-    # 工作单元：缺省 1 区域 = 1 元素；--split-subpaths 时 1 轮廓 = 1 元素
+    # 工作单元：缺省 1 区域 = 1 元素；--split-subpaths 时 1 外轮廓 = 1 元素（默认过滤内洞环）
     work = []
     if a.split_subpaths:
-        subs = load_subpaths(a.svg)
+        subs = load_subpaths(a.svg, keep_holes=a.keep_holes)
         for r in fills:
             for si, contour in enumerate(subs.get(r.region_id) or [r.points]):
                 work.append((r, contour, si))
     else:
         work = [(r, None, 0) for r in fills]
 
+    min_ring_pts = max(4, meta['delta1'] + 2, 0 if meta.get('cnt2_fixed_zero') else meta['delta2'] + 2)
+    cleaned_work = []
+    for (r, contour, si) in work:
+        raw_pts = [(int(round(x * 10)), int(round(y * 10)))
+                   for x, y in (contour if contour is not None else r.points)]
+        pts = _clean_int_ring(raw_pts, min_ring_pts)
+        if not pts:
+            continue
+        pts = thin(pts, a.max_points)
+        pts = _clean_int_ring(pts, min_ring_pts)
+        if not pts:
+            continue
+        cleaned_work.append((r, pts, si))
+    if not cleaned_work:
+        raise SystemExit('清理退化轮廓后没有可写区域')
+    work = cleaned_work
+
     out = bytearray(header)
     out += struct.pack('<H', len(work))
     ns, cids, per_region = [], [], []
-    for i, (r, contour, si) in enumerate(work):
-        pts = [(int(round(x * 10)), int(round(y * 10)))
-               for x, y in (contour if contour is not None else r.points)]
-        if pts[0] == pts[-1] and len(pts) > 3:
-            pts = pts[:-1]          # SVG 常把首点重复一次；点流不需要
-        pts = thin(pts, a.max_points)
+    for i, (r, pts, si) in enumerate(work):
         density = int(round(10.0 / r.density_mm)) if r.density_mm > 0 else 45
         angle = int(round(r.angle_deg)) % 360
         cid = cid_of[r.thread_hex.upper()]
         el, box = build_element(i == 0, meta, pts, cid, density, angle,
                                 (tx, ty), a.place, a.close_point,
-                                a.template_fill_class)
+                                a.template_fill_class, point_flag=a.point_flag)
         out += el
         # 体长公式自洽（体 = 0x142 + 2 + 14n）
         npts = len(pts) + (1 if a.close_point else 0)

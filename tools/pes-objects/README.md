@@ -29,10 +29,13 @@ Element body lengths:
 | `CEmbLine`, `CEmbSpecialShape` | `0x142 + 2 + 14n` |
 | `CEmbRect` | `0x142 + 8` |
 
-Body offsets that matter: `+0x00` two RECTs (tight box, grown box), `+0x10` 6 x f32
-affine (m4/m5 are the absolute translation in 0.1 mm), `+0x2E` u16 thread index,
-`+0x64` u16 fill density x10 (45 = 4.5 lines/mm), `+0x76` u16 fill angle in degrees,
-`+0x12E` and `+0x13A` counters that must track `n - delta`, `+0x142` the point stream.
+Body offsets that matter (live-verified on PE-DESIGN NEXT 9.x): `+0x00` two RECTs (tight box,
+grown box), `+0x10` 6 x f32 affine (m4/m5 are the absolute translation in 0.1 mm), `+0x2A` outline
+on/off, `+0x2C` fill on/off, `+0x2E` u16 outline thread index, `+0x76` u16 live fill density x10
+(45 = 4.5 lines/mm), `+0x94` u16 live fill angle in degrees, `+0x96` u16 live fill thread index,
+`+0x98` u16 tatami stitch length x10 mm (40 = 4.0 mm), `+0x12E`/`+0x134`/`+0x13A` three `(u16 seg, f32 t)`
+anchors (end `n-1`, entry `0`, exit `0` for fills — leaving a template's entry index `>= n` aborts
+deserialization), `+0x142` the point stream (`h1=h2=(x,y)` when Bezier flag bits `0x11`/`0x19` are set).
 
 ## Invariants learned the hard way
 

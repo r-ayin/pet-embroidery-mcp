@@ -287,7 +287,8 @@ def parse_objects(d, pec):
                           body_off=body_off, body_len=blen, end=end,
                           bbox1=struct.unpack_from("<4h", d, body_off),
                           aff=struct.unpack_from("<6f", d, body_off + 0x10),
-                          color_id=u16(d, body_off + 0x2E) if blen >= 0x30 else None))
+                          color_id=u16(d, body_off + 0x2E) if blen >= 0x30 else None,
+                          fill_color_id=u16(d, body_off + 0x96) if blen >= 0x98 else None))
         pos = end
     rows = [struct.unpack_from("<III", d, table_start + 12 * t) for t in range(count)]
     return dict(count=count, elems=elems, table_start=table_start,
@@ -418,12 +419,12 @@ def graft(src, container, out, pec_name=None, hoop=None, tail_mode="source",
     prefix = bytearray(cd[:ch["pec"]])
     old_rgbs = [int.from_bytes(r["rgb"], "big") for r in tt_recs]
     expected_obj_rgbs = []
+    expected_fill_rgbs = []
     for e in object_elems(cobjs):
         cid = e["color_id"]
-        if cid is not None and 0 <= cid < len(old_rgbs):
-            expected_obj_rgbs.append(old_rgbs[cid])
-        else:
-            expected_obj_rgbs.append(None)
+        expected_obj_rgbs.append(old_rgbs[cid] if (cid is not None and 0 <= cid < len(old_rgbs)) else None)
+        fcid = e.get("fill_color_id")
+        expected_fill_rgbs.append(old_rgbs[fcid] if (fcid is not None and 0 <= fcid < len(old_rgbs)) else None)
 
     need_rgb_fix = False
     if src_threads and len(src_threads) >= ncolors:
@@ -446,12 +447,19 @@ def graft(src, container, out, pec_name=None, hoop=None, tail_mode="source",
                   + bytearray(cd[cut_tail:ch["pec"]]))
         header_delta = len(prefix) - ch["pec"]
         remapped = 0
-        for e, want_rgb in zip(object_elems(cobjs), expected_obj_rgbs):
-            if want_rgb is None or e["body_len"] < 0x30:
-                continue
-            new_cid = _nearest_rgb_index(want_rgb, new_rgbs)
-            if new_cid != e["color_id"]:
-                struct.pack_into("<H", prefix, e["body_off"] + header_delta + 0x2E, new_cid)
+        for e, want_rgb, want_fill_rgb in zip(object_elems(cobjs), expected_obj_rgbs, expected_fill_rgbs):
+            changed = False
+            if want_rgb is not None and e["body_len"] >= 0x30:
+                new_cid = _nearest_rgb_index(want_rgb, new_rgbs)
+                if new_cid != e["color_id"]:
+                    struct.pack_into("<H", prefix, e["body_off"] + header_delta + 0x2E, new_cid)
+                    changed = True
+            if want_fill_rgb is not None and e["body_len"] >= 0x98:
+                new_fcid = _nearest_rgb_index(want_fill_rgb, new_rgbs)
+                if new_fcid != e.get("fill_color_id"):
+                    struct.pack_into("<H", prefix, e["body_off"] + header_delta + 0x96, new_fcid)
+                    changed = True
+            if changed:
                 remapped += 1
         log.append("线程表重建：%d -> %d 条（prefix %+d B，对象色号重映射 %d/%d）"
                    % (tt_count, ncolors, header_delta, remapped, len(expected_obj_rgbs)))
@@ -531,17 +539,20 @@ def graft(src, container, out, pec_name=None, hoop=None, tail_mode="source",
             if int.from_bytes(ntt_recs[i]["rgb"], "big") != src_threads[i]:
                 rgb_ok = False
     chk(rgb_ok, "S5 线程 RGB == 源设计", ",".join(t["rgb"].hex().upper() for t in ntt_recs))
+    new_rgb_set = {int.from_bytes(r["rgb"], "big") for r in ntt_recs}
     obj_rgb_bad = 0
-    for e, want_rgb in zip(object_elems(nobjs), expected_obj_rgbs):
-        if want_rgb is None or e["color_id"] is None:
-            continue
-        if not (0 <= e["color_id"] < len(ntt_recs)):
-            obj_rgb_bad += 1
-        else:
-            got_rgb = int.from_bytes(ntt_recs[e["color_id"]]["rgb"], "big")
-            if got_rgb != want_rgb and want_rgb in [int.from_bytes(r["rgb"], "big") for r in ntt_recs]:
+    for e, want_rgb, want_fill_rgb in zip(object_elems(nobjs), expected_obj_rgbs, expected_fill_rgbs):
+        if want_rgb is not None and e["color_id"] is not None:
+            if not (0 <= e["color_id"] < len(ntt_recs)):
                 obj_rgb_bad += 1
-    chk(obj_rgb_bad == 0, "S5 对象色号 +0x2E 颜色一致",
+            elif int.from_bytes(ntt_recs[e["color_id"]]["rgb"], "big") != want_rgb and want_rgb in new_rgb_set:
+                obj_rgb_bad += 1
+        if want_fill_rgb is not None and e.get("fill_color_id") is not None:
+            if not (0 <= e["fill_color_id"] < len(ntt_recs)):
+                obj_rgb_bad += 1
+            elif int.from_bytes(ntt_recs[e["fill_color_id"]]["rgb"], "big") != want_fill_rgb and want_fill_rgb in new_rgb_set:
+                obj_rgb_bad += 1
+    chk(obj_rgb_bad == 0, "S5 对象色号 +0x2E/+0x96 颜色一致",
         "不匹配 %d / %d" % (obj_rgb_bad, len(expected_obj_rgbs)))
     a_end, b_end = nobjs["residual"]
     n_obj_blocks = len(object_elems(nobjs))
