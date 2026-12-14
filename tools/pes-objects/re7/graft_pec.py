@@ -116,6 +116,72 @@ def make_thread_record(catalog, rgb_hex, name):
     return (bytes([len(cat)]) + cat + rgb + b"\x00" + b"\x0a\x00\x00\x00"
             + bytes([len(nm)]) + nm + bytes([10]) + b"EMBROIDERY" + b"\x00")
 
+# ------------------------------------------------------------------ 线程表定位
+def _cstr(d, p, limit):
+    """读 u8 长度前缀字符串；越界返回 (None, p)。"""
+    if p >= limit:
+        return None, p
+    n = d[p]
+    if p + 1 + n > limit:
+        return None, p
+    return bytes(d[p + 1:p + 1 + n]), p + 1 + n
+
+
+def _thread_record(d, p, limit):
+    """解析一条 v9 线程记录，非法返回 None。
+
+    记录 = u8 len + catalog(纯数字) + RGB u8x3 + 00 + 0A 00 00 00
+           + u8 len + name + u8 len + "EMBROIDERY" + u8 0
+    """
+    cat, q = _cstr(d, p, limit)
+    if cat is None or not (1 <= len(cat) <= 6) or not all(48 <= c <= 57 for c in cat):
+        return None
+    if q + 4 > limit:
+        return None
+    rgb = bytes(d[q:q + 3])
+    q += 3
+    if d[q] != 0:
+        return None
+    q += 1
+    if bytes(d[q:q + 4]) != b"\x0a\x00\x00\x00":
+        return None
+    q += 4
+    name, q = _cstr(d, q, limit)
+    typ, q = _cstr(d, q, limit)
+    empty, q = _cstr(d, q, limit)
+    if typ != b"EMBROIDERY" or empty != b"" or name is None:
+        return None
+    return dict(start=p, end=q, catalog=cat, rgb=rgb, name=name)
+
+
+def locate_thread_table(d, stop, lo=0x40, hi=0x2000):
+    """定位「正好止于对象数 u16」的线程表。
+
+    v9 头有两种排布：官方样本（parse_v9_header 的固定字段顺序成立）与
+    PE-DESIGN tutorial 克隆（元数据后还有一段数据，线程表落在更后面，
+    此时 parse_v9_header 会把 0 误读成 thread_count）。两者的共同不变式是
+    线程表结束偏移 == 对象数 u16 偏移（= 首元素 tag_off - 2），据此定位。
+
+    返回 dict(count_off, count, recs, end)；找不到返回 None。
+    """
+    hi = min(hi, stop, len(d) - 1)
+    for off in range(lo, hi - 1):
+        cnt = u16(d, off)
+        if not (1 <= cnt <= 64):
+            continue
+        p = off + 2
+        recs = []
+        ok = True
+        for _ in range(cnt):
+            r = _thread_record(d, p, min(len(d), stop + 0x1000))
+            if r is None:
+                ok = False
+                break
+            recs.append(r)
+            p = r["end"]
+        if ok and p == stop:
+            return dict(count_off=off, count=cnt, recs=recs, end=p)
+    return None
 
 # ------------------------------------------------------------------ PEC
 def pec_end_marker(d, off, core):
@@ -366,29 +432,50 @@ def graft(src, container, out, pec_name=None, hoop=None, tail_mode="source",
     except Exception as exc:
         log.append("WARN pyembroidery 读源线程表失败：%s" % exc)
 
-    # ---- 1) 线程表：数量必须 == PEC palette；RGB 必须与源设计一致
+    # ---- 1) 线程表：必须 == PEC palette 且 RGB == 源设计
+    #
+    # 定位：v9 头有两种排布（官方样本 / PE-DESIGN tutorial 克隆），线程表的绝对
+    # 偏移不同，但都满足「表尾 == 对象数 u16」（= 首元素 tag_off - 2）。按这个
+    # 不变式定位，不要用 parse_v9_header 的固定字段顺序猜：克隆排布会把 0 当成
+    # thread_count、把 header_end 算到 metadata 之后，于是把 header 之后的全部
+    # 字节（含容器自己的 PEC 段）都当成「表外数据」搬进 prefix。
+    stop = cobjs["elems"][0]["tag_off"] - 2 if cobjs["elems"] else ch["header_end"]
+    tt = locate_thread_table(cd, stop)
+    if tt:
+        tt_count, tt_recs = tt["count"], tt["recs"]
+        cut_count, cut_tail = tt["count_off"], tt["end"]
+        log.append("线程表定位：%d 条 @0x%X..0x%X（表尾 == 对象数 u16 @0x%X）"
+                   % (tt_count, cut_count, cut_tail, stop))
+    else:
+        tt_count, tt_recs = ch["thread_count"], ch["threads"]
+        cut_count, cut_tail = ch["counts_off"] + 6, ch["header_end"]
+        log.append("WARN 线程表未按「表尾 == 对象数 u16」定位到，退回 parse_v9_header "
+                   "字段（count=%d，表 @0x%X..0x%X）" % (tt_count, cut_count, cut_tail))
+
     prefix = bytearray(cd[:ch["pec"]])
     need_rgb_fix = False
     if src_threads and len(src_threads) >= ncolors:
         for i in range(ncolors):
-            if i >= ch["thread_count"]:
+            if i >= tt_count:
                 need_rgb_fix = True
-            elif int.from_bytes(ch["threads"][i]["rgb"], "big") != src_threads[i]:
+            elif int.from_bytes(tt_recs[i]["rgb"], "big") != src_threads[i]:
                 need_rgb_fix = True
-    if ch["thread_count"] != ncolors or need_rgb_fix:
+    if tt_count != ncolors or need_rgb_fix:
         if not src_threads or len(src_threads) < ncolors:
             raise SystemExit("线程表要重建，但拿不到源设计 %d 条线程 RGB" % ncolors)
         recs = [make_thread_record("%03d" % (800 + i), "%06X" % src_threads[i], "C%d" % (i + 1))
                 for i in range(ncolors)]
         blob = b"".join(recs)
-        old_blob_len = ch["header_end"] - (ch["counts_off"] + 8)
-        prefix = bytearray(cd[:ch["counts_off"] + 6]) + struct.pack("<H", ncolors) + blob \
-            + cd[ch["header_end"]:]
-        log.append("线程表重建：%d -> %d 条（header %+d B）" % (ch["thread_count"], ncolors,
-                                                             len(blob) - old_blob_len))
+        # 只重写 [count 字段, 表尾) 这一段，后面接 cd[表尾:PEC]（对象数 + 对象段 +
+        # 残块 + 对象表）。绝不能用 cd[表尾:]：那会把容器自己的 PEC 段整段搬进
+        # prefix，输出变成「旧 PEC 留在对象段之后 + 新 PEC 接在文件末尾」。
+        prefix = (bytearray(cd[:cut_count]) + struct.pack("<H", ncolors) + blob
+                  + bytearray(cd[cut_tail:ch["pec"]]))
+        log.append("线程表重建：%d -> %d 条（prefix %+d B）"
+                   % (tt_count, ncolors, len(prefix) - ch["pec"]))
     else:
         log.append("线程表：%d 条 == PEC palette %d，RGB 与源一致，无需重建"
-                   % (ch["thread_count"], ncolors))
+                   % (tt_count, ncolors))
 
     # ---- 2) 固定区2 #1/#2（绣框 W/H, mm）
     if hoop is not None:
@@ -448,15 +535,20 @@ def graft(src, container, out, pec_name=None, hoop=None, tail_mode="source",
     chk(bytes(nd[:8]) == V9_MAGIC and npec == pec_off, "S1 magic + PEC 偏移",
         "PEC=0x%X（文件 %d B）" % (npec, len(nd)))
     nheader = parse_v9_header(nd)
-    chk(nheader["thread_count"] == ncolors, "S5 线程表条数 == palette",
-        "%d vs %d" % (nheader["thread_count"], ncolors))
+    nobjs = parse_objects(nd, npec)
+    nstop = nobjs["elems"][0]["tag_off"] - 2 if nobjs["elems"] else nheader["header_end"]
+    ntt = locate_thread_table(nd, nstop)
+    ntt_count = ntt["count"] if ntt else nheader["thread_count"]
+    ntt_recs = ntt["recs"] if ntt else nheader["threads"]
+    chk(ntt_count == ncolors, "S5 线程表条数 == palette",
+        "%d vs %d（表 @0x%X，表尾 0x%X）" % (ntt_count, ncolors,
+                                            ntt["count_off"] if ntt else -1, nstop))
     rgb_ok = True
     if src_threads:
-        for i in range(min(ncolors, len(nheader["threads"]))):
-            if int.from_bytes(nheader["threads"][i]["rgb"], "big") != src_threads[i]:
+        for i in range(min(ncolors, len(ntt_recs))):
+            if int.from_bytes(ntt_recs[i]["rgb"], "big") != src_threads[i]:
                 rgb_ok = False
-    chk(rgb_ok, "S5 线程 RGB == 源设计", ",".join(t["rgb"].hex().upper() for t in nheader["threads"]))
-    nobjs = parse_objects(nd, npec)
+    chk(rgb_ok, "S5 线程 RGB == 源设计", ",".join(t["rgb"].hex().upper() for t in ntt_recs))
     a_end, b_end = nobjs["residual"]
     n_obj_blocks = len(object_elems(nobjs))
     chk(n_obj_blocks == nobjs["count"] == cobjs["count"], "S2 对象数",
@@ -537,7 +629,7 @@ def graft(src, container, out, pec_name=None, hoop=None, tail_mode="source",
                 obj_count=nobjs["count"], obj_bbox=objects_bbox(nobjs),
                 hoop=tuple(nheader["fixed2"][1:3]), fixed2=nheader["fixed2"],
                 hoop7=nheader["hoop7"], hoop_name=nheader["hoop_name"].decode("latin-1"),
-                threads=["%s" % t["rgb"].hex().upper() for t in nheader["threads"]],
+                threads=["%s" % t["rgb"].hex().upper() for t in ntt_recs],
                 pec_name=bytes(nd[pec_off + 3:pec_off + 19]).decode("latin-1"),
                 checks=checks, stitch=stitch_report, log=log, file_size=len(nd),
                 src_note=src_note)

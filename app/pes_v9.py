@@ -137,6 +137,41 @@ def template_path(settings: Any = None) -> Path | None:
     return discover_template()
 
 
+FILL_SAMPLE = "tutorial_6-autopunch.pes"
+
+
+def fill_template_path(settings: Any = None) -> Path | None:
+    """A sample carrying a closed fill CEmbLine; the region writer needs one."""
+
+    if "fill" in _discovered and _discovered["fill"] and Path(_discovered["fill"]).exists():
+        return _discovered["fill"]
+    override = os.environ.get("V9_FILL_TEMPLATE", "").strip()
+    if override:
+        candidate = Path(override)
+        _discovered["fill"] = candidate if candidate.exists() else None
+        return _discovered["fill"]
+    cfg_val = getattr(settings, "v9_fill_template", None) if settings is not None else None
+    if isinstance(cfg_val, str) and cfg_val.strip():
+        candidate = Path(cfg_val.strip())
+        if candidate.exists():
+            _discovered["fill"] = candidate
+            return candidate
+    found: Path | None = None
+    for root in _sample_roots():
+        # tutorial samples sit next to the Sample tree, not inside it
+        for base in (root, root.parent / "Tutorial"):
+            if not base.is_dir():
+                continue
+            hits = [p for p in sorted(base.rglob(FILL_SAMPLE)) if looks_like_v9(p)]
+            if hits:
+                found = hits[0]
+                break
+        if found:
+            break
+    _discovered["fill"] = found
+    return found
+
+
 def enabled(settings: Any = None) -> bool:
     if "PES_OBJECTS" in os.environ:
         return os.environ.get("PES_OBJECTS", "1").lower() not in {"0", "off", "false"}
@@ -234,8 +269,32 @@ def convert(
                     extracted.write_text(embedded, encoding="utf-8")
                     resolved_svg = extracted
 
-        ok, out = _run(
-            [
+        regions_json = path.with_name("regions.json")
+        fill_tpl = fill_template_path(settings)
+        use_regions = (
+            os.environ.get("V9_MODE", "regions").lower() != "runs"
+            and regions_json.is_file()
+            and resolved_svg is not None
+            and fill_tpl is not None
+        )
+        if use_regions:
+            # One closed fill object per Stage 3 region: density and angle stay editable
+            # in PE-DESIGN instead of being baked into stitch runs.
+            build_cmd = [
+                python,
+                str(OBJ / "re9" / "build_v9_regions.py"),
+                "--svg",
+                str(resolved_svg),
+                "--regions",
+                str(regions_json),
+                "--template",
+                str(fill_tpl),
+                "--out",
+                str(staged),
+                "--split-subpaths",
+            ]
+        else:
+            build_cmd = [
                 python,
                 str(OBJ / "re6" / "build_v9_runs.py"),
                 "--in",
@@ -248,7 +307,7 @@ def convert(
                 "0",
                 "--palette-from-design",
             ]
-        )
+        ok, out = _run(build_cmd)
         if not ok or not staged.exists():
             log.warning("pes objects: element build failed for %s: %s", path.name, out)
             return False
