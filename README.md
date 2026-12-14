@@ -8,7 +8,9 @@ embroidery-safe prompt (or skips AI entirely), removes the background, quantizes
 Brother / DMC / Madeira threads, digitizes the result with the ZigZag CLI (or a
 deterministic pyembroidery fallback), renders a stitch-accurate preview, lints the design
 against physical embroidery constraints, and returns PES / DST / JEF / VP3 / EXP files
-plus a printable production worksheet.
+plus a printable production worksheet. Every `.pes` is emitted as a PE-DESIGN v9
+container carrying object records, so the design opens as editable shapes rather than
+raw stitches - see [docs/pes-object-layer.md](docs/pes-object-layer.md).
 
 The interesting part is **conversational iteration**. Every turn is a new revision in a
 tree. The planner compares the config to the parent revision and reruns only the stages

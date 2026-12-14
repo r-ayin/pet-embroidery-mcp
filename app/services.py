@@ -26,6 +26,7 @@ import httpx
 from PIL import Image, ImageOps
 from pydantic import ValidationError
 
+from app import pes_v9
 from app.config import Settings
 from app.db import Database, utcnow
 from app.models import (
@@ -510,6 +511,11 @@ class EmbroideryService:
             )
             executed = output.stages_executed
             digitized = output.digitize
+            if pes_v9.enabled():
+                # Hand out a design PE-DESIGN can edit as shapes, not just as stitches.
+                pes_v9.upgrade_many(
+                    self.abs_path(self.rel_path(path)) for path in digitized.stitch_paths.values()
+                )
             stitch_paths = {fmt: self.rel_path(path) for fmt, path in digitized.stitch_paths.items()}
             primary_rel = self.rel_path(digitized.primary_path)
             stats = {**digitized.stats}
@@ -771,6 +777,8 @@ class EmbroideryService:
             target = self.revision_dir(project_id, resolved) / f"design.{fmt}"
             try:
                 reformat_stitch_file(primary_path, target)
+                if fmt == "pes":
+                    pes_v9.convert(target)
                 stitch_paths[fmt] = self.rel_path(target)
                 log.info("export: converted %s -> %s", primary_path.name, fmt)
             except Exception as exc:  # noqa: BLE001
