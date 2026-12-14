@@ -1,19 +1,19 @@
 #!/bin/bash
-# Design PES -> PE-DESIGN v9 file whose colour blocks are editable parametric objects.
+# Design PES -> PE-DESIGN v9 file whose stitches are editable parametric objects.
 #
 #   ./build_v9.sh design.pes out_dir [points_per_block]
 #
-# Steps: block stitches -> one CEmbLine object per colour block -> v9 container
-# (template header + count + elements + residue + object table + PEC) -> per-object
-# thread colour -> verify with the element splitter.
+# V9_MODE=blocks (default) -> one CEmbLine per colour block (compact sewing order)
+# V9_MODE=runs             -> one CEmbLine per stitch run (no false joins, 155 objects)
 #
-# Verified on PE-DESIGN NEXT 9.13: opens with the file's own name, no runtime
-# error, and the status bar shows stitches PE-DESIGN recomputes from the objects.
+# Verified on PE-DESIGN NEXT 9.13: opens under its own name, no runtime error, and
+# the status bar shows stitches PE-DESIGN recomputes from the objects.
 set -euo pipefail
 
 DESIGN=${1:?design .pes}
 OUTDIR=${2:?output directory}
 BUDGET=${3:-800}
+MODE=${V9_MODE:-blocks}
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -23,10 +23,14 @@ TEMPLATE=${V9_TEMPLATE:-"/mnt/c/Program Files (x86)/Common Files/BIL/PE-DESIGN N
 
 STEM="$(basename "${DESIGN%.pes}")"
 mkdir -p "$OUTDIR"
-V9="$OUTDIR/$STEM-v9.pes"
-V9C="$OUTDIR/$STEM-v9-color.pes"
+V9="$OUTDIR/$STEM-v9-$MODE.pes"
+V9C="$OUTDIR/$STEM-v9-$MODE-color.pes"
 
-"$PY" "$OBJ/re4/build_v9.py" --src "$DESIGN" --template "$TEMPLATE" --out "$V9" --budget "$BUDGET" 2>&1 | tail -4
+if [ "$MODE" = "runs" ]; then
+  "$PY" "$OBJ/re6/build_v9_runs.py" --in "$DESIGN" --template "$TEMPLATE" --out "$V9" --budget "$BUDGET" 2>&1 | tail -4
+else
+  "$PY" "$OBJ/re4/build_v9.py" --src "$DESIGN" --template "$TEMPLATE" --out "$V9" --budget "$BUDGET" 2>&1 | tail -4
+fi
 
 COLORS=$("$PY" "$OBJ/re5/palette_from_design.py" "$DESIGN")
 echo "block colours: $COLORS"
