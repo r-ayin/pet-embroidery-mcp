@@ -139,6 +139,7 @@ def load_template(path, cls, elem_index=None, min_points=8):
                           f02a=u16(d, body_off + 0x02A),
                           f074=u16(d, body_off + 0x074),
                           f066=u16(d, body_off + 0x066),
+                          f02c=u16(d, body_off + 0x02C),
                           closure=_closure_ratio(pts), area=_signed_area(pts)))
     if not cands:
         raise SystemExit('模板 %s 里没有 %s 元素' % (path, cls))
@@ -151,8 +152,12 @@ def load_template(path, cls, elem_index=None, min_points=8):
         fill = chosen[0]
         why = 'explicit --template-elem'
     else:
+        # 真实填充对象的点 flag 是 0x11 / 0x19；flag 全 0 的是 auto-punch 的勾边
+        # 路径，用它会把每个区域都缝成线迹而不是榻榻米填充。
         pool = [c for c in cands
-                if c['flags'] == [0] and c['closure'] < 0.15 and c['n'] >= min_points]
+                if c['flags'] and set(c['flags']) <= {17, 25}
+                and c['f02a'] == 0 and c['f02c'] == 1
+                and c['closure'] < 0.15 and c['n'] >= min_points]
         if not pool:
             raise SystemExit(
                 '模板 %s 里找不到「闭合填充」%s（判据: 点 flag 全 0 + 首末闭合率<0.15 + n>=%d）。\n'
@@ -163,16 +168,16 @@ def load_template(path, cls, elem_index=None, min_points=8):
                                         for c in cands[:12])))
         # +0x074 == 2 是语料里唯一的榻榻米填充标记（其余闭合对象是 1）；
         # +0x02A == 1 是闭合标记；最后按点数取大。
-        fill = max(pool, key=lambda c: (c['f074'] == 2, c['f02a'] == 1, c['n']))
-        why = ('auto: flags==[0], closure<0.15, +0x074=%d, +0x02A=%d, n=%d'
-               % (fill['f074'], fill['f02a'], fill['n']))
+        fill = max(pool, key=lambda c: (c['n'], abs(c['area'])))
+        why = ('auto: flags in {17,25}, +0x02A=%d, +0x02C=%d, n=%d'
+               % (fill['f02a'], fill['f02c'], fill['n']))
 
     b = fill['body_off']
     attr = bytes(d[b:b + HEADER_LEN])
     n = fill['n']
     delta1 = n - u16(attr, CNT1_OFF)
     delta2 = n - u16(attr, CNT2_OFF)
-    if not (0 <= delta1 <= 8 and 0 <= delta2 <= 8):
+    if not (0 <= delta1 <= 8 and 0 <= delta2 <= n):
         raise SystemExit('模板派生计数反推失败: n=%d 0x12E=%d 0x13A=%d'
                          % (n, u16(attr, CNT1_OFF), u16(attr, CNT2_OFF)))
     r1 = struct.unpack_from('<4h', attr, RECT1_OFF)

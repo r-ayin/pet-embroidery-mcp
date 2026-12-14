@@ -51,6 +51,12 @@ affine (m4/m5 are the absolute translation in 0.1 mm), `+0x2E` u16 thread index,
    the PEC changed.
 5. **Saving inside PE-DESIGN rewrites the PEC**; re-run `graft_pec.py` afterwards if the
    file must keep sewing exactly what it shows.
+6. **Fill vs outline is decided by the point flags, not by a class name.** A real tatami
+   fill uses point flags `0x11` / `0x19` with `+0x02A = 0` and `+0x02C = 1`. Point flags of
+   `0` with `+0x02A = 1`, `+0x02C = 0` is the auto-punch *outline* shape: cloning that
+   attribute header makes PE-DESIGN draw every region as a running-stitch contour. The
+   writer now requires `flags ⊆ {0x11, 0x19} && +0x02A == 0 && +0x02C == 1` when picking
+   its template element.
 
 ## Tools
 
