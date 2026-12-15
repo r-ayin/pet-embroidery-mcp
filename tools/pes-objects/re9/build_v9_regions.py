@@ -726,19 +726,27 @@ def thin(points, max_points):
 
 # ---------------------------------------------------------------- element
 def build_element(first, meta, pts, color_id, density, angle, offset,
-                  place, close_point, cls, point_flag=None, stroke=False):
+                  place, close_point, cls, point_flag=None, stroke=False, underlay=None):
     if first:
         head = struct.pack('<HHH', NEW_TAG, 0, len(cls)) + cls.encode('ascii')
     else:
         head = struct.pack('<H', REF_TAG)
     body = bytearray(meta['attr'])
     if stroke:
-        # 线迹分区：开轮廓平针（+0x02A=1 开启轮廓，+0x02C=1 平针跑针，而非 0=2mm之字缎面）
-        # 并关闭区域填充（+0x066=0）与底衬（+0x072=0），避免对细线重复铺榻榻米或加粗2mm之字边。
+        # 线迹分区（仅在提示词明确要求勾边/线稿时启用）：
+        # 开轮廓平针（+0x02A=1 开启轮廓，+0x02C=1 平针跑针，而非 0=2mm之字缎面）
+        # 并关闭区域填充（+0x066=0）与底衬（+0x072=0）。
         struct.pack_into('<H', body, 0x02A, 1)
         struct.pack_into('<H', body, 0x02C, 1)
         struct.pack_into('<H', body, 0x066, 0)
         struct.pack_into('<H', body, 0x072, 0)
+    else:
+        # 区域填充对象：确保关轮廓（+0x02A=0）、开区域填充（+0x066=1），
+        # 这样 PE-DESIGN 中所有对象统一在「区域缝制」面板修改密度/角度/线色。
+        struct.pack_into('<H', body, 0x02A, 0)
+        struct.pack_into('<H', body, 0x066, 1)
+        if underlay is not None:
+            struct.pack_into('<H', body, 0x072, 1 if underlay else 0)
     ox, oy = (offset if place == 'affine' else (0, 0))
     xs = [x + ox for x, y in pts]
     ys = [y + oy for x, y in pts]
@@ -898,10 +906,10 @@ def main(argv=None):
     ap.add_argument('--include-strokes', dest='include_strokes', action='store_true', default=True,
                     help='把 fine_line/narrow_satin/satin_border 也写成对象（默认开，全量可编辑）')
     ap.add_argument('--no-strokes', dest='include_strokes', action='store_false')
-    ap.add_argument('--stroke-mode', default='outline', choices=('fill', 'outline', 'centerline'),
-                    help='线迹分区写成轮廓跑针（outline，默认）、中心线（centerline）或实心填充（fill）')
-    ap.add_argument('--stroke-density-scale', type=float, default=1.6,
-                    help='线迹分区为 fill 模式时的密度倍数（缺省 1.6）')
+    ap.add_argument('--stroke-mode', default='fill', choices=('fill', 'outline', 'centerline'),
+                    help='线迹分区默认写成区域填充（fill，统一在区域缝制中修改）；提示词显式要求勾边时用 outline')
+    ap.add_argument('--stroke-density-scale', type=float, default=1.0,
+                    help='线迹分区为 fill 模式时的密度倍数（缺省 1.0，避免细条密度暴涨）')
     ap.add_argument('--route-optimize', dest='route_optimize', action='store_true', default=True,
                     help='同 Z 层内按同色聚合 + 质心最近邻重排以减少跳针与换色（默认开）')
     ap.add_argument('--no-route-optimize', dest='route_optimize', action='store_false')
@@ -1012,11 +1020,13 @@ def main(argv=None):
             outline = True
         if is_stroke and not outline:
             density = max(1, int(round(density * a.stroke_density_scale)))
+        # 窄条带作为区域填充时关闭底衬（+0x072=0），保持全部在区域缝制面板可调且不叠厚
+        use_underlay = False if (is_stroke and not outline) else None
         el, box = build_element(i == 0, meta, pts, cid, density, angle,
                                 (tx, ty), a.place,
                                 a.close_point or outline,
                                 a.template_fill_class, point_flag=a.point_flag,
-                                stroke=outline)
+                                stroke=outline, underlay=use_underlay)
         out += el
         # 体长公式自洽（体 = 0x142 + 2 + 14n）
         npts = len(pts) + (1 if (a.close_point or outline) else 0)

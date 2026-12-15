@@ -20,6 +20,7 @@ from __future__ import annotations
 import gzip
 import logging
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -266,6 +267,67 @@ def _run(cmd: list[str], timeout: int = 900) -> tuple[bool, str]:
     return True, done.stdout.strip()[-800:]
 
 
+_NEGATED_OUTLINE_RE = re.compile(
+    r"(?:无|不要|不加|不用|去掉|去除|取消|免|没有)\s*(?:任何|黑色|深色|粗|细)?\s*"
+    r"(?:勾边|描边|轮廓线?|外轮廓|边框|锁边|包边|跑针|线稿)"
+    r"|\b(?:no|without|zero)\s+(?:dark\s+|black\s+|thick\s+|thin\s+)?(?:outlines?|contours?|borders?|line\s*-?\s*art)\b"
+    r"|\boutline\s*-\s*free\b",
+    re.IGNORECASE,
+)
+
+_POSITIVE_OUTLINE_RE = re.compile(
+    r"(?:勾边|描边|轮廓线|外轮廓|锁边|包边|跑针|平针|三倍重针|线稿|红线绣|素描线|单线绣)"
+    r"|\b(?:outline|outlines|outlined|contour\s+line|line\s*-?\s*art|lineart|running\s+stitch|triple\s+run|satin\s+border|redwork|sketch\s+line)\b",
+    re.IGNORECASE,
+)
+
+
+def prompt_requests_outline(
+    custom_prompt: str = "",
+    prompt_delta: str = "",
+    *,
+    style_preset: str | None = None,
+    stitch_style: str | None = None,
+) -> bool:
+    """Return True only when the user explicitly asked for outlines/lineart.
+
+    By default every PE-DESIGN v9 object is emitted as a Region Fill (+0x02A=0,
+    +0x066=1) so users edit all stitches uniformly in the Region Sew panel.
+    Negated instructions like '无勾边' or 'outline-free' never trigger outline mode.
+    """
+
+    if (style_preset or "").strip().lower() == "minimal_lineart":
+        return True
+    if (stitch_style or "").strip().lower() == "contour":
+        return True
+    combined = " ".join(part.strip() for part in (custom_prompt or "", prompt_delta or "") if part and part.strip())
+    if not combined:
+        return False
+    scrubbed = _NEGATED_OUTLINE_RE.sub(" ", combined)
+    return bool(_POSITIVE_OUTLINE_RE.search(scrubbed))
+
+
+def resolve_stroke_mode(config: Any = None, *, stroke_mode: str | None = None) -> str:
+    """Resolve v9 build_v9_regions --stroke-mode: default 'fill', 'outline' only if requested."""
+
+    if stroke_mode in ("fill", "outline", "centerline"):
+        return stroke_mode
+    if config is None:
+        return "fill"
+    custom_prompt = getattr(config, "custom_prompt", "") or ""
+    prompt_delta = getattr(config, "prompt_delta", "") or ""
+    style_preset = getattr(config, "style_preset", None)
+    stitch_style = getattr(config, "stitch_style", None)
+    if prompt_requests_outline(
+        custom_prompt,
+        prompt_delta,
+        style_preset=style_preset,
+        stitch_style=stitch_style,
+    ):
+        return "outline"
+    return "fill"
+
+
 def convert(
     path: Path,
     *,
@@ -275,6 +337,7 @@ def convert(
     hoop_size_mm: str | None = None,
     settings: Any = None,
     force: bool = False,
+    stroke_mode: str = "fill",
 ) -> bool:
     """Upgrade one .pes in place to #PES0090 with object records, own PEC, and SVG trailer.
 
@@ -333,8 +396,10 @@ def convert(
         out = ""
         used_mode = "runs"
         if use_regions:
-            # One closed fill object per Stage 3 region: density and angle stay editable
-            # in PE-DESIGN instead of being baked into stitch runs.
+            resolved_stroke_mode = stroke_mode if stroke_mode in ("fill", "outline", "centerline") else "fill"
+            # One closed fill object per Stage 3 region by default (stroke_mode='fill')
+            # so every object is edited in PE-DESIGN's Region Sew panel; switches to
+            # running-stitch outline only when explicitly requested by prompt/lineart.
             ok, out = _run(
                 [
                     python,
@@ -348,6 +413,8 @@ def convert(
                     "--out",
                     str(staged),
                     "--split-subpaths",
+                    "--stroke-mode",
+                    resolved_stroke_mode,
                 ]
             )
             if ok and staged.exists():
@@ -425,6 +492,7 @@ def upgrade_many(
     hoop_size_mm: str | None = None,
     settings: Any = None,
     force: bool = False,
+    stroke_mode: str = "fill",
 ) -> dict[str, bool]:
     result: dict[str, bool] = {}
     if not enabled(settings):
@@ -439,6 +507,7 @@ def upgrade_many(
                     hoop_size_mm=hoop_size_mm,
                     settings=settings,
                     force=force,
+                    stroke_mode=stroke_mode,
                 )
             except Exception as exc:  # noqa: BLE001 - never fail an export over this
                 log.warning("pes objects: %s skipped: %s", p, exc)

@@ -512,6 +512,7 @@ class EmbroideryService:
             executed = output.stages_executed
             digitized = output.digitize
             v9_upgraded = False
+            v9_stroke_mode = pes_v9.resolve_stroke_mode(ProjectConfig(**revision["config"]))
             if pes_v9.enabled(self.settings):
                 # Hand out a design PE-DESIGN can edit as shapes, not just as stitches,
                 # while keeping the real PEC and any embedded ZZSVG001 editable SVG.
@@ -520,6 +521,7 @@ class EmbroideryService:
                     svg_path=digitized.editable_svg_path,
                     hoop_size_mm=digitized.linter.hoop_size_mm,
                     settings=self.settings,
+                    stroke_mode=v9_stroke_mode,
                 )
                 v9_upgraded = any(v9_res.values())
             stitch_paths = {fmt: self.rel_path(path) for fmt, path in digitized.stitch_paths.items()}
@@ -530,6 +532,7 @@ class EmbroideryService:
                 pes_file = digitized.stitch_paths["pes"]
                 stats["pes_version"] = "#PES0090"
                 stats["v9_objects"] = True
+                stats["v9_stroke_mode"] = v9_stroke_mode
                 stats["stitch_only_pes"] = pes_file.with_name(pes_file.stem + ".stitch-only.pes").name
                 digitized.linter.metrics.pes_version = "#PES0090"
             else:
@@ -783,6 +786,7 @@ class EmbroideryService:
         if not stitch_paths:
             raise ServiceError("revision has no stitch files to export", code="no_stitch_files", status_code=409)
 
+        v9_stroke_mode = pes_v9.resolve_stroke_mode(config)
         primary_rel = stitch_paths.get(config.output_format) or next(iter(stitch_paths.values()))
         primary_path = self.abs_path(primary_rel)
         for fmt in requested:
@@ -792,7 +796,7 @@ class EmbroideryService:
             try:
                 reformat_stitch_file(primary_path, target)
                 if fmt == "pes" and pes_v9.enabled(self.settings):
-                    pes_v9.convert(target, settings=self.settings)
+                    pes_v9.convert(target, settings=self.settings, stroke_mode=v9_stroke_mode)
                 stitch_paths[fmt] = self.rel_path(target)
                 log.info("export: converted %s -> %s", primary_path.name, fmt)
             except Exception as exc:  # noqa: BLE001
@@ -831,7 +835,7 @@ class EmbroideryService:
                 if path.exists() and fmt == "pes" and pes_v9.enabled(self.settings):
                     # Revisions digitized before the object layer existed get upgraded
                     # on export, so every download is shapes, not just stitches.
-                    pes_v9.convert(path, settings=self.settings)
+                    pes_v9.convert(path, settings=self.settings, stroke_mode=v9_stroke_mode)
                 if path.exists():
                     archive.write(path, f"{folder}/design.{fmt}")
                     included.append(path.name)

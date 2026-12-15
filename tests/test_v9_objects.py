@@ -142,11 +142,11 @@ def test_generated_pes_carries_object_records(client: TestClient, photo_bytes: b
             assert 0 <= fcid < len(tt_hexes), f"OOB fill color index {fcid} vs {len(tt_hexes)}"
             assert tt_hexes[cid] in valid_hexes, f"outline color {tt_hexes[cid]} not in {valid_hexes}"
             assert tt_hexes[fcid] in valid_hexes, f"fill color {tt_hexes[fcid]} not in {valid_hexes}"
-            # Never emit a 2mm zigzag satin border + Tatami double-fill on strokes:
-            # either pure fill (+2A=0, +66=1) or pure running-stitch outline (+2A=1, +2C=1, +66=0).
-            assert (outline_on == 0 and fill_on == 1) or (
-                outline_on == 1 and outline_type == 1 and fill_on == 0
-            ), f"unexpected stroke/fill combo: +2A={outline_on} +2C={outline_type} +66={fill_on}"
+            # Default output emits EVERY region as pure Region Fill (+2A=0, +66=1)
+            # so users edit all stitches uniformly in PE-DESIGN's Region Sew panel.
+            assert outline_on == 0 and fill_on == 1, (
+                f"expected default all-fill object (+2A=0, +66=1), got +2A={outline_on} +2C={outline_type} +66={fill_on}"
+            )
             assert npts >= 4, f"degenerate polygon with only {npts} points"
             assert entry_seg < npts, f"entry segment {entry_seg} >= npts {npts}"
             assert 5 <= dens <= 100, f"unexpected fill density {dens}"
@@ -354,3 +354,20 @@ def test_force_reupgrade_rebuilds_existing_v9_preserving_stitch_backup(
     assert pes_v9.looks_like_v9(design)
     assert backup.read_bytes() == backup_before
     assert hybrid_pes.has_payload(design.read_bytes()) is True
+
+
+def test_prompt_requests_outline_defaults_to_all_fill_and_respects_negation():
+    # Default and negated prompts always stay in all-fill mode
+    assert pes_v9.prompt_requests_outline() is False
+    assert pes_v9.prompt_requests_outline("水彩绘本风，无勾边，纯平涂色块") is False
+    assert pes_v9.prompt_requests_outline("不要描边，也不要任何外轮廓") is False
+    assert pes_v9.prompt_requests_outline("outline-free pastel blocks, no dark outline") is False
+    assert pes_v9.prompt_requests_outline("", "", style_preset="flat_patch") is False
+    assert pes_v9.prompt_requests_outline("", "", style_preset="korean_soft") is False
+
+    # Explicit outline / lineart prompts or minimal_lineart preset switch to outline mode
+    assert pes_v9.prompt_requests_outline("给宠物加一圈黑色细勾边") is True
+    assert pes_v9.prompt_requests_outline("", "眼睛周围加上深色描边") is True
+    assert pes_v9.prompt_requests_outline("use a clean black running stitch outline") is True
+    assert pes_v9.prompt_requests_outline("", "", style_preset="minimal_lineart") is True
+    assert pes_v9.prompt_requests_outline("", "", stitch_style="contour") is True
