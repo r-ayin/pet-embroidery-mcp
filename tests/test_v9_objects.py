@@ -131,6 +131,9 @@ def test_generated_pes_carries_object_records(client: TestClient, photo_bytes: b
                 continue
             cid = _struct.unpack_from("<H", blob, body_off + 0x2E)[0]
             fcid = _struct.unpack_from("<H", blob, body_off + 0x96)[0]
+            outline_on = _struct.unpack_from("<H", blob, body_off + 0x2A)[0]
+            outline_type = _struct.unpack_from("<H", blob, body_off + 0x2C)[0]
+            fill_on = _struct.unpack_from("<H", blob, body_off + 0x66)[0]
             dens = _struct.unpack_from("<H", blob, body_off + 0x76)[0]
             ang = _struct.unpack_from("<H", blob, body_off + 0x94)[0]
             entry_seg = _struct.unpack_from("<H", blob, body_off + 0x134)[0]
@@ -139,6 +142,11 @@ def test_generated_pes_carries_object_records(client: TestClient, photo_bytes: b
             assert 0 <= fcid < len(tt_hexes), f"OOB fill color index {fcid} vs {len(tt_hexes)}"
             assert tt_hexes[cid] in valid_hexes, f"outline color {tt_hexes[cid]} not in {valid_hexes}"
             assert tt_hexes[fcid] in valid_hexes, f"fill color {tt_hexes[fcid]} not in {valid_hexes}"
+            # Never emit a 2mm zigzag satin border + Tatami double-fill on strokes:
+            # either pure fill (+2A=0, +66=1) or pure running-stitch outline (+2A=1, +2C=1, +66=0).
+            assert (outline_on == 0 and fill_on == 1) or (
+                outline_on == 1 and outline_type == 1 and fill_on == 0
+            ), f"unexpected stroke/fill combo: +2A={outline_on} +2C={outline_type} +66={fill_on}"
             assert npts >= 4, f"degenerate polygon with only {npts} points"
             assert entry_seg < npts, f"entry segment {entry_seg} >= npts {npts}"
             assert 5 <= dens <= 100, f"unexpected fill density {dens}"
@@ -274,3 +282,75 @@ def test_fresh_machine_without_template_degrades_gracefully_to_hybrid_v6(
     assert caps["pes_v9_objects"]["effective_mode"] == "none"
     assert caps["pes_v9_objects"]["template_found"] is False
     assert caps["pes_v9_objects"]["fill_template_found"] is False
+
+
+def test_hole_splitting_and_routing_optimization_unit():
+    import sys
+    from pathlib import Path
+
+    re9_dir = Path(__file__).resolve().parents[1] / "tools" / "pes-objects" / "re9"
+    re8_dir = Path(__file__).resolve().parents[1] / "tools" / "pes-objects" / "re8"
+    for p in (re9_dir, re8_dir):
+        if str(p) not in sys.path:
+            sys.path.insert(0, str(p))
+
+    import build_v9_regions as bvr
+    import region_geometry as rg
+
+    # Square ring 20x20 mm with a 10x10 mm interior hole -> must split into >= 2 hole-free pieces
+    outer = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]
+    hole = [(5.0, 5.0), (15.0, 5.0), (15.0, 15.0), (5.0, 15.0)]
+    grouped = bvr._group_outer_with_holes([outer, hole])
+    assert len(grouped) == 1
+    assert len(grouped[0][1]) == 1
+
+    pieces, n_holes = bvr._split_polygon_with_holes(outer, [hole], min_hole_area_mm2=1.5)
+    assert n_holes == 1
+    assert len(pieces) >= 2
+    # The center of the hole (10, 10) must NOT lie inside any split piece
+    for piece in pieces:
+        assert not bvr._point_in_poly((10.0, 10.0), piece)
+
+    # Routing optimization: same-Z ping-pong colors should batch cleanly and cut travel distance
+    def make_item(rid, z, role, color, cx, cy):
+        r = rg.Region(
+            region_id=rid,
+            role=role,
+            thread_hex=color,
+            density_mm=0.4,
+            angle_deg=0.0,
+            z_layer=z,
+            points=[(cx, cy), (cx + 1.0, cy), (cx + 1.0, cy + 1.0), (cx, cy + 1.0)],
+        )
+        pts = [(int(x * 10), int(y * 10)) for x, y in r.points]
+        return (r, pts, 0)
+
+    work = [
+        make_item("a1", 2, "secondary_fill", "#AA0000", 0.0, 0.0),
+        make_item("b1", 2, "secondary_fill", "#0000AA", 50.0, 0.0),
+        make_item("a2", 2, "secondary_fill", "#AA0000", 2.0, 0.0),
+        make_item("b2", 2, "secondary_fill", "#0000AA", 52.0, 0.0),
+        make_item("top", 4, "fine_line", "#000000", 25.0, 0.0),
+    ]
+    ordered, stats = bvr._optimize_routing(work)
+    assert ordered[-1][0].region_id == "top"  # Z-layer 4 strictly stays on top
+    assert stats["switches_after"] < stats["switches_before"]
+    assert stats["travel_after_mm"] < stats["travel_before_mm"]
+
+
+@_REQUIRES_TEMPLATE
+def test_force_reupgrade_rebuilds_existing_v9_preserving_stitch_backup(
+    service, client: TestClient, photo_bytes: bytes
+):
+    data = _new_project(client, photo_bytes)
+    rev_dir = service.revision_dir(data["project_id"], data["revision_id"])
+    design = rev_dir / "design.pes"
+    backup = rev_dir / "design.stitch-only.pes"
+    assert pes_v9.looks_like_v9(design)
+    assert backup.is_file() and not pes_v9.looks_like_v9(backup)
+    backup_before = backup.read_bytes()
+
+    assert pes_v9.convert(design, force=True) is True
+    assert pes_v9.looks_like_v9(design)
+    assert backup.read_bytes() == backup_before
+    assert hybrid_pes.has_payload(design.read_bytes()) is True

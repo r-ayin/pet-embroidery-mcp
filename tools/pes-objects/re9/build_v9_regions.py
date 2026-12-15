@@ -296,24 +296,303 @@ def _point_in_poly(pt, poly):
     return inside
 
 
-def _filter_outer_subpaths(contours):
-    """Drop interior hole rings contained inside a larger contour of the same path."""
+def _group_outer_with_holes(contours):
+    """Group a path's subpaths into [(outer, [hole, ...]), ...] via even-odd nesting."""
     if len(contours) <= 1:
-        return contours
+        return [(c, []) for c in contours]
     areas = [_poly_area_abs(c) for c in contours]
-    kept = []
+    depths = []
+    parents = []
     for i, c in enumerate(contours):
-        is_hole = False
         probe = c[0]
+        enclosing = []
         for j, other in enumerate(contours):
             if i == j or areas[j] <= areas[i]:
                 continue
             if _point_in_poly(probe, other):
-                is_hole = True
-                break
-        if not is_hole:
-            kept.append(c)
-    return kept or [contours[max(range(len(contours)), key=lambda i: areas[i])]]
+                enclosing.append(j)
+        depths.append(len(enclosing))
+        # Immediate parent is the smallest enclosing contour
+        parent = min(enclosing, key=lambda j: areas[j]) if enclosing else -1
+        parents.append(parent)
+
+    groups = {}
+    order = []
+    for i, c in enumerate(contours):
+        if depths[i] % 2 == 0:
+            groups[i] = (c, [])
+            order.append(i)
+    for i, c in enumerate(contours):
+        if depths[i] % 2 == 1:
+            p = parents[i]
+            if p in groups:
+                groups[p][1].append(c)
+    if not order:
+        best = max(range(len(contours)), key=lambda i: areas[i])
+        return [(contours[best], [])]
+    return [groups[i] for i in order]
+
+
+def _filter_outer_subpaths(contours):
+    """Drop interior hole rings contained inside a larger contour of the same path."""
+    return [outer for outer, _holes in _group_outer_with_holes(contours)]
+
+
+def _split_polygon_with_holes(outer, holes, *, min_hole_area_mm2=1.5, max_depth=6):
+    """Split a filled polygon with interior holes into hole-free simple polygons.
+
+    PE-DESIGN v9 CEmbLine elements only represent simple single-ring polygons.
+    When a filled region contains significant interior holes (>= min_hole_area_mm2),
+    we rasterize (outer - holes) and recursively slice through the largest hole's
+    pole of inaccessibility along the narrowest foreground bridge, keeping a tiny
+    (~0.15 mm) overlap across the solid bridge so pull compensation never opens a seam.
+    """
+    sig_holes = [h for h in holes if _poly_area_abs(h) >= min_hole_area_mm2]
+    if not sig_holes:
+        return [outer], 0
+    try:
+        import cv2
+        import numpy as np
+    except Exception:  # noqa: BLE001
+        return [outer], 0
+
+    xs = [p[0] for p in outer]
+    ys = [p[1] for p in outer]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    w_mm = max_x - min_x
+    h_mm = max_y - min_y
+    if w_mm <= 1e-4 or h_mm <= 1e-4:
+        return [outer], 0
+
+    # 12 px/mm (~0.083 mm/px, finer than PES 0.1 mm grid), capped at 1400 px
+    ppm = min(12.0, 1400.0 / max(w_mm, h_mm))
+    ppm = max(ppm, 4.0)
+    pad = 4
+    img_w = int(round(w_mm * ppm)) + 2 * pad + 2
+    img_h = int(round(h_mm * ppm)) + 2 * pad + 2
+    if img_w < 8 or img_h < 8 or img_w > 2000 or img_h > 2000:
+        return [outer], 0
+
+    def to_px(ring):
+        arr = np.array(
+            [[int(round((x - min_x) * ppm)) + pad, int(round((y - min_y) * ppm)) + pad]
+             for x, y in ring],
+            dtype=np.int32,
+        )
+        return arr.reshape((-1, 1, 2))
+
+    mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    cv2.fillPoly(mask, [to_px(outer)], 255)
+    for h in sig_holes:
+        cv2.fillPoly(mask, [to_px(h)], 0)
+
+    min_hole_px2 = min_hole_area_mm2 * ppm * ppm
+    min_piece_px2 = max(9.0, 0.20 * ppm * ppm)
+    approx_eps = max(0.65, 0.08 * ppm)
+    desired_ov = max(1, int(round(0.15 * ppm)))
+    pieces = []
+
+    def emit_simple(submask):
+        cnts, _ = cv2.findContours(submask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in cnts:
+            if cv2.contourArea(cnt) < min_piece_px2:
+                continue
+            approx = cv2.approxPolyDP(cnt, approx_eps, True)
+            if len(approx) < 3:
+                approx = cnt
+            ring = [
+                ((float(pt[0][0]) - pad) / ppm + min_x,
+                 (float(pt[0][1]) - pad) / ppm + min_y)
+                for pt in approx
+            ]
+            if len(ring) >= 3 and _poly_area_abs(ring) >= 0.15:
+                pieces.append(ring)
+
+    def recurse(submask, depth):
+        cnts, hier = cv2.findContours(submask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts or hier is None:
+            return
+        h_arr = hier[0]
+        hole_idxs = [
+            idx for idx in range(len(cnts))
+            if h_arr[idx][3] >= 0 and cv2.contourArea(cnts[idx]) >= min_hole_px2
+        ]
+        if not hole_idxs or depth >= max_depth:
+            emit_simple(submask)
+            return
+
+        # Pick the largest remaining hole and find its pole of inaccessibility
+        h_idx = max(hole_idxs, key=lambda idx: cv2.contourArea(cnts[idx]))
+        hcnt = cnts[h_idx]
+        hx, hy, hw, hh = cv2.boundingRect(hcnt)
+        hole_mask = np.zeros((hh + 2, hw + 2), dtype=np.uint8)
+        shifted = hcnt.copy()
+        shifted[:, 0, 0] -= (hx - 1)
+        shifted[:, 0, 1] -= (hy - 1)
+        cv2.drawContours(hole_mask, [shifted], -1, 255, thickness=-1)
+        dist = cv2.distanceTransform(hole_mask, cv2.DIST_L2, 5)
+        _min_v, max_r, _min_loc, max_loc = cv2.minMaxLoc(dist)
+        cx = hx - 1 + max_loc[0]
+        cy = hy - 1 + max_loc[1]
+        cx = max(1, min(img_w - 2, cx))
+        cy = max(1, min(img_h - 2, cy))
+
+        # Cut along the axis with shorter foreground bridge (minimal seam length)
+        v_span = int(np.count_nonzero(submask[:, cx]))
+        h_span = int(np.count_nonzero(submask[cy, :]))
+        ov = min(desired_ov, max(0, int(max_r) - 1))
+
+        total_px = int(np.count_nonzero(submask))
+        if v_span <= h_span:
+            m1 = submask.copy()
+            m1[:, min(img_w, cx + ov + 1):] = 0
+            m2 = submask.copy()
+            m2[:, :max(0, cx - ov)] = 0
+        else:
+            m1 = submask.copy()
+            m1[min(img_h, cy + ov + 1):, :] = 0
+            m2 = submask.copy()
+            m2[:max(0, cy - ov), :] = 0
+
+        c1 = int(np.count_nonzero(m1))
+        c2 = int(np.count_nonzero(m2))
+        if c1 == 0 or c2 == 0 or (c1 >= total_px and c2 >= total_px):
+            # Fallback to strict disjoint split through (cx, cy)
+            m1 = submask.copy()
+            m2 = submask.copy()
+            if v_span <= h_span:
+                m1[:, cx:] = 0
+                m2[:, :cx] = 0
+            else:
+                m1[cy:, :] = 0
+                m2[:cy, :] = 0
+            c1 = int(np.count_nonzero(m1))
+            c2 = int(np.count_nonzero(m2))
+            if c1 == 0 or c2 == 0 or (c1 >= total_px and c2 >= total_px):
+                emit_simple(submask)
+                return
+
+        recurse(m1, depth + 1)
+        recurse(m2, depth + 1)
+
+    recurse(mask, 0)
+    if not pieces:
+        return [outer], 0
+    return pieces, len(sig_holes)
+
+
+def _centroid_01mm(pts):
+    if not pts:
+        return (0.0, 0.0)
+    sx = sum(p[0] for p in pts)
+    sy = sum(p[1] for p in pts)
+    n = float(len(pts))
+    return (sx / n, sy / n)
+
+
+def _route_metrics(work):
+    """Return (total_jump_travel_mm, color_switches) for an ordered work list."""
+    if len(work) <= 1:
+        return 0.0, 0
+    travel = 0.0
+    switches = 0
+    prev_c = _centroid_01mm(work[0][1])
+    prev_col = work[0][0].thread_hex.upper()
+    for r, pts, _si in work[1:]:
+        cur_c = _centroid_01mm(pts)
+        dx = cur_c[0] - prev_c[0]
+        dy = cur_c[1] - prev_c[1]
+        travel += (dx * dx + dy * dy) ** 0.5 / 10.0
+        col = r.thread_hex.upper()
+        if col != prev_col:
+            switches += 1
+        prev_c = cur_c
+        prev_col = col
+    return travel, switches
+
+
+def _optimize_routing(work):
+    """Z-layer-preserving same-color batching + centroid greedy nearest-neighbor.
+
+    Preserves strict Z occlusion (z_layer ascending; within the same z_layer,
+    fills always come before outline strokes) while collapsing color ping-pong
+    and cutting inter-object jump travel.
+    """
+    if len(work) <= 2:
+        t, s = _route_metrics(work)
+        return work, dict(travel_before_mm=t, travel_after_mm=t,
+                          switches_before=s, switches_after=s)
+
+    travel_before, switches_before = _route_metrics(work)
+
+    # Group strictly by (z_layer, 0 if fill else 1) so occlusion is never violated
+    bands = {}
+    band_order = []
+    for item in work:
+        r = item[0]
+        key = (r.z_layer, 0 if r.is_fill else 1)
+        if key not in bands:
+            bands[key] = []
+            band_order.append(key)
+        bands[key].append(item)
+    band_order.sort()
+
+    ordered = []
+    cur_pos = None
+
+    for key in band_order:
+        items = bands[key]
+        by_color = {}
+        for item in items:
+            col = item[0].thread_hex.upper()
+            by_color.setdefault(col, []).append(item)
+
+        remaining_colors = list(by_color.keys())
+        while remaining_colors:
+            if cur_pos is None:
+                # Start with the color holding the largest total polygon area (base anchor)
+                best_col = max(
+                    remaining_colors,
+                    key=lambda c: sum(_poly_area_abs(it[1]) for it in by_color[c]),
+                )
+            else:
+                # Pick the color whose nearest element is closest to current head position
+                # (prefer staying on the exact same color as previous band if available!)
+                prev_col = ordered[-1][0].thread_hex.upper() if ordered else None
+                if prev_col in remaining_colors:
+                    best_col = prev_col
+                else:
+                    def col_dist(c):
+                        return min(
+                            (p[0] - cur_pos[0]) ** 2 + (p[1] - cur_pos[1]) ** 2
+                            for p in (_centroid_01mm(it[1]) for it in by_color[c])
+                        )
+                    best_col = min(remaining_colors, key=col_dist)
+
+            remaining_colors.remove(best_col)
+            pool = [(it, _centroid_01mm(it[1])) for it in by_color[best_col]]
+
+            while pool:
+                if cur_pos is None:
+                    best_idx = max(range(len(pool)), key=lambda i: _poly_area_abs(pool[i][0][1]))
+                else:
+                    best_idx = min(
+                        range(len(pool)),
+                        key=lambda i: (pool[i][1][0] - cur_pos[0]) ** 2
+                        + (pool[i][1][1] - cur_pos[1]) ** 2,
+                    )
+                chosen_item, chosen_pos = pool.pop(best_idx)
+                ordered.append(chosen_item)
+                cur_pos = chosen_pos
+
+    travel_after, switches_after = _route_metrics(ordered)
+    return ordered, dict(
+        travel_before_mm=round(travel_before, 1),
+        travel_after_mm=round(travel_after, 1),
+        switches_before=switches_before,
+        switches_after=switches_after,
+    )
 
 
 def _clean_int_ring(pts, min_pts):
@@ -339,6 +618,25 @@ def _clean_int_ring(pts, min_pts):
         x1, y1 = dedup[nxt]
         out.append((int(round(x0 + (x1 - x0) * frac)), int(round(y0 + (y1 - y0) * frac))))
     return out
+
+
+def load_subpaths_grouped(svg_path):
+    """Return {region_id: [(outer, [hole, ...]), ...]} for every <path> with region-id."""
+    import xml.etree.ElementTree as ET
+    res = {}
+    for el in ET.parse(svg_path).iter():
+        if not el.tag.endswith('path'):
+            continue
+        rid = None
+        for k, v in el.attrib.items():
+            if k.endswith('region-id'):
+                rid = v
+        if not rid:
+            continue
+        contours = _split_subpaths(el.get('d', ''))
+        if contours:
+            res[rid] = _group_outer_with_holes(contours)
+    return res
 
 
 def load_subpaths(svg_path, *, keep_holes=False):
@@ -435,10 +733,12 @@ def build_element(first, meta, pts, color_id, density, angle, offset,
         head = struct.pack('<H', REF_TAG)
     body = bytearray(meta['attr'])
     if stroke:
-        # 线迹分区：关填充、开轮廓（+0x02A=1, +0x02C=0），实测同一样本改成这对值后
-        # PE-DESIGN 从榻榻米填充切到沿线跑针，针数由 11,912 变为 13,443。
+        # 线迹分区：开轮廓平针（+0x02A=1 开启轮廓，+0x02C=1 平针跑针，而非 0=2mm之字缎面）
+        # 并关闭区域填充（+0x066=0）与底衬（+0x072=0），避免对细线重复铺榻榻米或加粗2mm之字边。
         struct.pack_into('<H', body, 0x02A, 1)
-        struct.pack_into('<H', body, 0x02C, 0)
+        struct.pack_into('<H', body, 0x02C, 1)
+        struct.pack_into('<H', body, 0x066, 0)
+        struct.pack_into('<H', body, 0x072, 0)
     ox, oy = (offset if place == 'affine' else (0, 0))
     xs = [x + ox for x, y in pts]
     ys = [y + oy for x, y in pts]
@@ -587,16 +887,24 @@ def main(argv=None):
     ap.add_argument('--close-point', action='store_true',
                     help='末点重复首点（模板闭合样本并不重复，缺省不重复）')
     ap.add_argument('--split-subpaths', action='store_true',
-                    help='多子路径区域拆成多个元素（默认自动过滤内洞环，只保留外轮廓）')
+                    help='多子路径区域拆成多个元素（默认按外轮廓 + 内洞切分处理）')
     ap.add_argument('--keep-holes', action='store_true',
-                    help='配合 --split-subpaths 使用：保留内洞子路径不剔除')
+                    help='配合 --split-subpaths 使用：原样保留内洞子路径不切分也不剔除')
+    ap.add_argument('--split-holes', dest='split_holes', action='store_true', default=True,
+                    help='将带显著内洞的填充区域布尔切分为无洞简单多边形（默认开）')
+    ap.add_argument('--no-split-holes', dest='split_holes', action='store_false')
+    ap.add_argument('--min-hole-area', type=float, default=1.5,
+                    help='触发布尔切分的最小内洞面积 mm²（缺省 1.5；微孔保留不切）')
     ap.add_argument('--include-strokes', dest='include_strokes', action='store_true', default=True,
                     help='把 fine_line/narrow_satin/satin_border 也写成对象（默认开，全量可编辑）')
     ap.add_argument('--no-strokes', dest='include_strokes', action='store_false')
-    ap.add_argument('--stroke-mode', default='fill', choices=('fill', 'outline', 'centerline'),
-                    help='线迹分区写成实心填充（fill，默认）还是轮廓跑针（outline）')
+    ap.add_argument('--stroke-mode', default='outline', choices=('fill', 'outline', 'centerline'),
+                    help='线迹分区写成轮廓跑针（outline，默认）、中心线（centerline）或实心填充（fill）')
     ap.add_argument('--stroke-density-scale', type=float, default=1.6,
-                    help='线迹分区密度倍数（缺省 1.6，让窄条更接近缎面观感）')
+                    help='线迹分区为 fill 模式时的密度倍数（缺省 1.6）')
+    ap.add_argument('--route-optimize', dest='route_optimize', action='store_true', default=True,
+                    help='同 Z 层内按同色聚合 + 质心最近邻重排以减少跳针与换色（默认开）')
+    ap.add_argument('--no-route-optimize', dest='route_optimize', action='store_false')
     ap.add_argument('--point-flag', type=int, default=None,
                     help='覆盖点组 flag（缺省沿用模板首点 flag）')
     ap.add_argument('--report', default=None, help='写出逐区域 JSON 报告')
@@ -636,13 +944,35 @@ def main(argv=None):
     else:
         tx = ty = 0
 
-    # 工作单元：缺省 1 区域 = 1 元素；--split-subpaths 时 1 外轮廓 = 1 元素（默认过滤内洞环）
+    # 工作单元：--split-subpaths 时 1 简单轮廓 = 1 元素；填充区域若带显著内洞则布尔切分
     work = []
+    holes_detected = 0
+    holes_split_pieces = 0
     if a.split_subpaths:
-        subs = load_subpaths(a.svg, keep_holes=a.keep_holes)
-        for r in fills:
-            for si, contour in enumerate(subs.get(r.region_id) or [r.points]):
-                work.append((r, contour, si))
+        if a.keep_holes:
+            subs = load_subpaths(a.svg, keep_holes=True)
+            for r in fills:
+                for si, contour in enumerate(subs.get(r.region_id) or [r.points]):
+                    work.append((r, contour, si))
+        else:
+            grouped = load_subpaths_grouped(a.svg)
+            for r in fills:
+                groups = grouped.get(r.region_id) or [(r.points, [])]
+                is_filled = r.is_fill or (a.stroke_mode == 'fill')
+                si = 0
+                for outer, holes in groups:
+                    if a.split_holes and is_filled and holes:
+                        pieces, n_holes = _split_polygon_with_holes(
+                            outer, holes, min_hole_area_mm2=a.min_hole_area
+                        )
+                        if n_holes > 0:
+                            holes_detected += n_holes
+                            holes_split_pieces += max(0, len(pieces) - 1)
+                    else:
+                        pieces = [outer]
+                    for piece in pieces:
+                        work.append((r, piece, si))
+                        si += 1
     else:
         work = [(r, None, 0) for r in fills]
 
@@ -662,6 +992,10 @@ def main(argv=None):
     if not cleaned_work:
         raise SystemExit('清理退化轮廓后没有可写区域')
     work = cleaned_work
+
+    route_stats = None
+    if a.route_optimize:
+        work, route_stats = _optimize_routing(work)
 
     out = bytearray(header)
     out += struct.pack('<H', len(work))
@@ -714,9 +1048,16 @@ def main(argv=None):
                  list(struct.unpack_from('<4h', meta['attr'], 0)), meta['margin'],
                  tuple(round(v, 2) for v in meta['aff'])))
         print('源 SVG    : %s' % a.svg)
-        print('区域      : %d fill / %d 总数（角色 %s） -> 元素 %d（%s）'
+        print('区域      : %d fill / %d 总数（角色 %s） -> 元素 %d（%s, stroke=%s）'
               % (len(fills), len(regions), dict(Counter(r.role for r in regions)),
-                 len(work), '每子路径一个' if a.split_subpaths else '每区域一个'))
+                 len(work), '每子路径一个' if a.split_subpaths else '每区域一个', a.stroke_mode))
+        if holes_detected:
+            print('内洞切分  : %d 个显著内洞（>= %.2f mm²）-> 新增 %d 片无洞多边形'
+                  % (holes_detected, a.min_hole_area, holes_split_pieces))
+        if route_stats:
+            print('走线优化  : 跳针距离 %.1f -> %.1f mm，换色 %d -> %d 次'
+                  % (route_stats['travel_before_mm'], route_stats['travel_after_mm'],
+                     route_stats['switches_before'], route_stats['switches_after']))
         print('颜色      : %d 种 %s' % (len(colors), colors))
         print('平移      : (%d, %d) 0.1mm = (%.1f, %.1f) mm' % (tx, ty, tx / 10.0, ty / 10.0))
         print('输出      : %s  (%d B, count=%d, PEC=0x%X)'
@@ -746,6 +1087,8 @@ def main(argv=None):
                           margin=list(meta['margin']), aff=list(meta['aff']),
                           box=meta['template_box'], flags=meta['point_flags'][:1]),
             svg=str(a.svg), out=str(a.out), count=len(work), regions_fill=len(fills),
+            stroke_mode=a.stroke_mode, holes_detected=holes_detected,
+            holes_split_pieces=holes_split_pieces, route_stats=route_stats,
             offset=[tx, ty], colors=colors, regions=per_region,
             points=ns, out_bytes=len(out), pec_off=pec_off), indent=1),
             encoding='utf-8')

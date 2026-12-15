@@ -274,13 +274,18 @@ def convert(
     svg_path: Path | None = None,
     hoop_size_mm: str | None = None,
     settings: Any = None,
+    force: bool = False,
 ) -> bool:
-    """Upgrade one .pes in place to #PES0090 with object records, own PEC, and SVG trailer."""
+    """Upgrade one .pes in place to #PES0090 with object records, own PEC, and SVG trailer.
+
+    When ``force=True``, already-converted #PES0090 files are rebuilt from scratch
+    (preferring the sibling ``design.stitch-only.pes`` backup as the PEC source).
+    """
 
     path = Path(path)
     if not path.exists() or path.suffix.lower() != ".pes":
         return False
-    if looks_like_v9(path):
+    if not force and looks_like_v9(path):
         return True
     if not tools_present():
         log.warning("pes objects: tools/pes-objects scripts not found; leaving %s as stitch data", path.name)
@@ -290,6 +295,9 @@ def convert(
     if line_tpl is None and fill_tpl is None:
         log.info("pes objects: no PE-DESIGN template found, leaving %s as stitch data", path.name)
         return False
+
+    backup = path.with_name(path.stem + ".stitch-only" + path.suffix)
+    src_pes = backup if (force and backup.is_file() and not looks_like_v9(backup)) else path
 
     work = path.with_name(path.stem + ".v9work")
     work.mkdir(parents=True, exist_ok=True)
@@ -307,7 +315,7 @@ def convert(
             if sibling_svg.is_file():
                 resolved_svg = sibling_svg
             else:
-                embedded = _extract_embedded_svg(path)
+                embedded = _extract_embedded_svg(path) or _extract_embedded_svg(src_pes)
                 if embedded:
                     extracted = work / "embedded.svg"
                     extracted.write_text(embedded, encoding="utf-8")
@@ -357,7 +365,7 @@ def convert(
                     python,
                     str(OBJ / "re6" / "build_v9_runs.py"),
                     "--in",
-                    str(path),
+                    str(src_pes),
                     "--template",
                     str(line_tpl),
                     "--out",
@@ -376,7 +384,7 @@ def convert(
             python,
             str(OBJ / "re7" / "graft_pec.py"),
             "--src",
-            str(path),
+            str(src_pes),
             "--container",
             str(staged),
             "--out",
@@ -396,10 +404,8 @@ def convert(
             log.warning("pes objects: %s did not come back as a v9 container", path.name)
             return False
 
-        if keep_backup:
-            backup = path.with_name(path.stem + ".stitch-only" + path.suffix)
-            if not backup.exists():
-                shutil.copy2(path, backup)
+        if keep_backup and not backup.exists() and not looks_like_v9(path):
+            shutil.copy2(path, backup)
         shutil.copy2(final, path)
         log.info(
             "pes objects: %s upgraded to v9 (%s mode, hybrid_svg=%s)",
@@ -418,6 +424,7 @@ def upgrade_many(
     svg_path: Path | None = None,
     hoop_size_mm: str | None = None,
     settings: Any = None,
+    force: bool = False,
 ) -> dict[str, bool]:
     result: dict[str, bool] = {}
     if not enabled(settings):
@@ -431,6 +438,7 @@ def upgrade_many(
                     svg_path=svg_path,
                     hoop_size_mm=hoop_size_mm,
                     settings=settings,
+                    force=force,
                 )
             except Exception as exc:  # noqa: BLE001 - never fail an export over this
                 log.warning("pes objects: %s skipped: %s", p, exc)

@@ -387,3 +387,49 @@ def test_protect_files_requires_bearer_when_enabled(tmp_path):
         assert client.get("/files/assets/missing.png").status_code == 401
         resp = client.get("/files/assets/missing.png", headers={"Authorization": "Bearer super-secret-token"})
         assert resp.status_code == 404
+
+
+def test_rate_limiting_api_and_generate_buckets(tmp_path: Path):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        gemini_api_key="test-gemini",
+        allow_fallback_digitizer=True,
+        working_size=320,
+        zigzag_bin="definitely-not-installed-zigzag",
+        public_base_url="http://testserver",
+        api_auth_token="",
+        rate_limit_api_per_min=3,
+        rate_limit_generate_per_min=1,
+    )
+    settings.ensure_directories()
+    service = EmbroideryService(settings)
+    app = create_app(service=service, settings=settings)
+    with TestClient(app) as client:
+        # /health is exempt from rate limiting and exposes configured limits
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["capabilities"]["rate_limit"] == {
+            "generate_per_min": 1,
+            "api_per_min": 3,
+        }
+
+        # General API bucket allows 3 requests per client IP, blocks the 4th with 429
+        ip_a = {"X-Forwarded-For": "203.0.113.10"}
+        for _ in range(3):
+            r = client.get("/api/v1/presets", headers=ip_a)
+            assert r.status_code == 200
+            assert r.headers["X-RateLimit-Limit"] == "3"
+        blocked = client.get("/api/v1/presets", headers=ip_a)
+        assert blocked.status_code == 429
+        assert blocked.json()["code"] == "rate_limited"
+        assert blocked.json()["bucket"] == "api"
+        assert int(blocked.headers["Retry-After"]) >= 1
+
+        # Separate client IP gets its own independent quota and generate bucket
+        ip_b = {"X-Forwarded-For": "203.0.113.20"}
+        first_gen = client.post("/api/v1/projects", json={}, headers=ip_b)
+        assert first_gen.status_code == 422  # consumed generate slot, validation error
+        second_gen = client.post("/api/v1/projects", json={}, headers=ip_b)
+        assert second_gen.status_code == 429
+        assert second_gen.json()["bucket"] == "generate"
+        assert int(second_gen.headers["Retry-After"]) >= 1

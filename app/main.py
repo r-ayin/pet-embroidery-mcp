@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import hmac
 import logging
+import math
 import mimetypes
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
 from typing import Any
@@ -65,6 +68,52 @@ def _resolve_public_base(request: Request, settings: Settings) -> str:
     if settings.public_base_url and not settings.public_base_url.startswith(local_prefixes):
         return settings.base_url
     return str(request.base_url).rstrip("/")
+
+
+class _SlidingWindowLimiter:
+    """In-memory per-client 60-second sliding-window rate limiter."""
+
+    def __init__(self, window_s: float = 60.0) -> None:
+        self.window_s = window_s
+        self._hits: dict[tuple[str, str], deque[float]] = {}
+
+    def check(self, bucket: str, client_key: str, limit: int) -> tuple[bool, int, int]:
+        """Return (allowed, remaining, retry_after_s)."""
+        if limit <= 0:
+            return True, 0, 0
+        now = time.monotonic()
+        cutoff = now - self.window_s
+        key = (bucket, client_key)
+        q = self._hits.get(key)
+        if q is None:
+            q = deque()
+            self._hits[key] = q
+        while q and q[0] <= cutoff:
+            q.popleft()
+        if len(q) >= limit:
+            retry_after = max(1, int(math.ceil(q[0] + self.window_s - now)))
+            return False, 0, retry_after
+        q.append(now)
+        # Opportunistically prune idle keys to bound memory
+        if len(self._hits) > 2048:
+            stale = [k for k, dq in self._hits.items() if not dq or dq[-1] <= cutoff]
+            for k in stale:
+                self._hits.pop(k, None)
+        return True, max(0, limit - len(q)), 0
+
+
+def _client_key(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    xri = request.headers.get("x-real-ip", "").strip()
+    if xri:
+        return xri
+    if request.client and request.client.host:
+        return request.client.host
+    return "local"
 
 
 def create_app(service: EmbroideryService | None = None, settings: Settings | None = None) -> FastAPI:
@@ -143,6 +192,74 @@ def create_app(service: EmbroideryService | None = None, settings: Settings | No
                 )
         return await call_next(request)
 
+    limiter = _SlidingWindowLimiter(window_s=60.0)
+
+    @app.middleware("http")
+    async def rate_limit(request: Request, call_next):
+        if request.method == "OPTIONS":
+            return await call_next(request)
+        path = request.url.path
+        is_api = path == "/mcp" or path.startswith("/mcp/") or path.startswith("/api/v1/")
+        if not is_api:
+            return await call_next(request)
+
+        key = _client_key(request)
+        is_generate = request.method == "POST" and (
+            path == "/api/v1/projects"
+            or (path.startswith("/api/v1/projects/") and path.endswith("/revisions"))
+        )
+        if is_generate and settings.rate_limit_generate_per_min > 0:
+            allowed, _rem, retry_after = limiter.check(
+                "generate", key, settings.rate_limit_generate_per_min
+            )
+            if not allowed:
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": (
+                            f"Generation rate limit exceeded "
+                            f"({settings.rate_limit_generate_per_min}/min). Retry in {retry_after}s."
+                        ),
+                        "code": "rate_limited",
+                        "bucket": "generate",
+                        "retry_after_s": retry_after,
+                    },
+                    headers={
+                        "Retry-After": str(retry_after),
+                        "X-RateLimit-Limit": str(settings.rate_limit_generate_per_min),
+                        "X-RateLimit-Remaining": "0",
+                    },
+                )
+
+        if settings.rate_limit_api_per_min > 0:
+            allowed, remaining, retry_after = limiter.check(
+                "api", key, settings.rate_limit_api_per_min
+            )
+            if not allowed:
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": (
+                            f"API rate limit exceeded "
+                            f"({settings.rate_limit_api_per_min}/min). Retry in {retry_after}s."
+                        ),
+                        "code": "rate_limited",
+                        "bucket": "api",
+                        "retry_after_s": retry_after,
+                    },
+                    headers={
+                        "Retry-After": str(retry_after),
+                        "X-RateLimit-Limit": str(settings.rate_limit_api_per_min),
+                        "X-RateLimit-Remaining": "0",
+                    },
+                )
+            response = await call_next(request)
+            response.headers["X-RateLimit-Limit"] = str(settings.rate_limit_api_per_min)
+            response.headers["X-RateLimit-Remaining"] = str(remaining)
+            return response
+
+        return await call_next(request)
+
     # -------------------------------------------------------------- handlers
     @app.exception_handler(ServiceError)
     async def service_error_handler(_: Request, exc: ServiceError):
@@ -171,6 +288,10 @@ def create_app(service: EmbroideryService | None = None, settings: Settings | No
             "capabilities": {
                 "hybrid_pes_rust": hybrid_pes.is_available(),
                 "pes_v9_objects": pes_v9.status(settings),
+                "rate_limit": {
+                    "generate_per_min": settings.rate_limit_generate_per_min,
+                    "api_per_min": settings.rate_limit_api_per_min,
+                },
             },
         }
 

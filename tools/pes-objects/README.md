@@ -31,7 +31,9 @@ Element body lengths:
 
 Body offsets that matter (live-verified on PE-DESIGN NEXT 9.x): `+0x00` two RECTs (tight box,
 grown box), `+0x10` 6 x f32 affine (m4/m5 are the absolute translation in 0.1 mm), `+0x2A` outline
-on/off, `+0x2C` fill on/off, `+0x2E` u16 outline thread index, `+0x76` u16 live fill density x10
+on/off (`0`=off, `1`=on), `+0x2C` outline stitch type (`0`=zigzag satin, `1`=running stitch,
+`2`=triple, `4`=motif, `5`=stem, `6`=candlewick), `+0x2E` u16 outline thread index, `+0x66` fill
+on/off (`0`=off, `1`=on), `+0x72` underlay on/off, `+0x76` u16 live fill density x10
 (45 = 4.5 lines/mm), `+0x94` u16 live fill angle in degrees, `+0x96` u16 live fill thread index,
 `+0x98` u16 tatami stitch length x10 mm (40 = 4.0 mm), `+0x12E`/`+0x134`/`+0x13A` three `(u16 seg, f32 t)`
 anchors (end `n-1`, entry `0`, exit `0` for fills — leaving a template's entry index `>= n` aborts
@@ -54,12 +56,12 @@ deserialization), `+0x142` the point stream (`h1=h2=(x,y)` when Bezier flag bits
    the PEC changed.
 5. **Saving inside PE-DESIGN rewrites the PEC**; re-run `graft_pec.py` afterwards if the
    file must keep sewing exactly what it shows.
-6. **Fill vs outline is decided by the point flags, not by a class name.** A real tatami
-   fill uses point flags `0x11` / `0x19` with `+0x02A = 0` and `+0x02C = 1`. Point flags of
-   `0` with `+0x02A = 1`, `+0x02C = 0` is the auto-punch *outline* shape: cloning that
-   attribute header makes PE-DESIGN draw every region as a running-stitch contour. The
-   writer now requires `flags ⊆ {0x11, 0x19} && +0x02A == 0 && +0x02C == 1` when picking
-   its template element.
+6. **Fill vs outline is controlled by `+0x02A`, `+0x02C`, `+0x066`, and point flags — not class name.**
+   A real tatami fill uses point flags `0x11`/`0x19` with `+0x02A = 0` (outline off), `+0x066 = 1`
+   (fill on). A running-stitch outline sets `+0x02A = 1` (outline on), `+0x02C = 1` (running stitch;
+   `0` is a 2 mm zigzag satin border!), `+0x066 = 0` (fill off), `+0x072 = 0` (underlay off).
+   Leaving `+0x02C = 0` and `+0x066 = 1` turns every stroke into a double-stitched 2 mm zigzag +
+   tatami fill (52k+ stitches instead of ~17k). The writer enforces these invariants automatically.
 
 ## Tools
 

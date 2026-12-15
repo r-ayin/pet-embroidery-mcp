@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     max_upload_mb: float = 25.0
     allow_local_paths: bool = True
     cors_origins: str = "*"
+    rate_limit_generate_per_min: int = 12
+    rate_limit_api_per_min: int = 120
 
     # -- jobs / pipeline ---------------------------------------------------
     job_workers: int = 2
