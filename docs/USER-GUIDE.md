@@ -13,10 +13,11 @@
 | 交互文档 | `https://emb.34-3-98-2.sslip.io/docs` |
 | 健康检查 | `https://emb.34-3-98-2.sslip.io/health`（无需令牌） |
 | 鉴权 | HTTP 头 `Authorization: Bearer <令牌>` |
+| 频率限制 | 生成接口 `12 次/分钟`，通用 API 与 `/mcp` `120 次/分钟`（按客户端 IP 滑动窗口，超限返回 `429`） |
 | 上传大小上限 | 25 MB |
 
 服务本身跑在本地机器上，通过谷歌云主机（34.3.98.2）做公网出口与 TLS。
-数据、模板、模型密钥都留在本地，云主机只转发流量。
+数据、PE-DESIGN 模板（已本地化至 `data/templates/`，不依赖 E 盘）、模型密钥都留在本地，云主机只转发流量。
 
 ---
 
@@ -184,15 +185,15 @@ print(rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
 }
 ```
 
-返回 `project_id` 与 `revision_id`，作业在后台跑。
+返回 `project_id`、`revision_id` 与 `job_id`，作业在后台跑。
 
 ### 第 3 步：轮询
 
 ```json
-{ "project_id": "xxxx", "revision_id": "rev_1" }
+{ "job_id": "xxxx" }
 ```
 
-状态依次为 `queued → running → succeeded`（或 `failed`，带错误原因）。
+状态依次为 `queued → running → completed`（或 `failed`，带错误原因）。
 
 ### 第 4 步：导出
 
@@ -219,25 +220,26 @@ print(rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
 两种 `.pes` 的区别：
 
 ```text
-design.pes            → 打开后是 84 个填充对象，能拖密度滑块、改角度
+design.pes            → 打开后是全部可编辑的填充 + 平针轮廓对象，能拖密度滑块、改角度、调线色
 design.stitch-only.pes → 打开后是一条死针迹，只能看不能调
 ```
 
-### 6.1 对象覆盖范围（重要）
+### 6.1 对象覆盖范围与工艺优化
 
-`design.pes` 里当前有 **220 个对象**，覆盖 Stage 3 的全部 220 个外轮廓分区：
+`design.pes` 默认采用 **全量可编辑 + 内洞切分 + 走线优化** 策略（以三花猫 `rev_7` 为例，共 **229 个独立可编辑对象**）：
 
-| 分区类型 | 数量 | 写法 |
+| 分区类型 | 写法与 PE-DESIGN 行为 | 说明 |
 |---|---|---|
-| 填充类（base_fill / secondary_fill / micro_highlight / wide_satin） | 86 | 榻榻米填充对象 |
-| 线迹类（fine_line / narrow_satin / satin_border） | 134 | 窄条带填充对象（密度 ×1.6） |
+| 填充类（`base_fill` / `secondary_fill` / `micro_highlight` / `wide_satin`） | 榻榻米填充对象（`+0x02A=0, +0x066=1`） | 选中任意色块即可独立调密度、角度、线色、针长 |
+| 线迹类（`fine_line` / `narrow_satin` / `satin_border`） | 平针轮廓跑针（`+0x02A=1, +0x02C=1, +0x066=0`） | 保持全部线条可编辑，避免 2 mm 之字缎面叠绣导致针数暴涨 |
 
-两条已知边界：
+已内置的三项自动优化：
 
-1. **91 个内洞无法表达**。PE-DESIGN 的对象是简单闭合多边形，没有多轮廓对象（已用官方样本验证：点列表里的 flag=0 是拐点属性，不是轮廓分隔符）。带洞区域目前会按外轮廓整块填充。
-2. **对象重算针数高于原设计**。原设计针迹 13,018；对象层按填充重算是 30,239，因为细线分区从「一条线」变成了「窄条带填充」。PEC 段仍是原来的 13,018 针，两者只在 PE-DESIGN 里保存后才会统一。
+1. **显著内洞自动布尔切分（`--split-holes`，默认开启）**：由于 PE-DESIGN `CEmbLine` 仅支持简单单环多边形，管线会自动对面积 `≥ 1.5 mm²` 的内洞沿最窄实心桥切分为无洞多边形（接缝处保留 ~0.15 mm 重合防拉缩裂隙；极小微孔自动豁免防碎针）。
+2. **对象重算针数控制在健康区间**：线迹默认改为纯平针跑针后，三花猫样稿在 PE-DESIGN NEXT 实测为 **17,663 针**（旧版窄条填充为 30,239 针），与原机绣 PEC（13,018 针）接近。如需切回窄条实心填充或仅保留填充层，可在 CLI 指定 `--stroke-mode fill` 或 `--no-strokes`。
+3. **保 Z 序同色聚合与质心最近邻路由（`--route-optimize`，默认开启）**：严格保持 `z_layer` 遮挡与「同层先填充后勾边」，将同色块聚合后按质心最近邻排序，实测三花猫跳针距离减少约 **62%**（`7,891 → 2,987 mm`）、换色次数减少 **66%**（`47 → 16 次`）。
 
-想要轻一点：生成时加 `--stroke-density-scale 0.6`；只想保留填充层（84 对象、11,912 针）：加 `--no-strokes`。
+> 提示：SVG 源轮廓为折线（`M/L/Z`），未做贝塞尔曲线拟合；对绝大多数 55–90 mm 绣片实绣观感无明显影响。
 
 ---
 
@@ -327,10 +329,11 @@ design.stitch-only.pes → 打开后是一条死针迹，只能看不能调
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | `401 Unauthorized` | 令牌缺失或错误 | 检查 `Authorization: Bearer ...` 拼写 |
+| `429 Too Many Requests` | 触发滑动窗口限流 | 按响应头 `Retry-After` 稍后重试，或在 `.env.public` 调整 `RATE_LIMIT_GENERATE_PER_MIN` / `RATE_LIMIT_API_PER_MIN`（设 `0` 可关闭） |
 | `502 Bad Gateway` | 本地服务或隧道断了 | 在服务机器执行 `systemctl status pet-embroidery frpc-emb` |
 | 连接超时 | Windows 休眠 / WSL 关闭 | 唤醒机器，等 10 秒重试 |
 | 作业 `failed` | 图像模型报错或余额不足 | 看返回的错误信息，换 `provider` 或补余额 |
-| 导出的 pes 打不开 | 模板缺失，降级为针迹文件 | 检查 `.env.public` 里 `V9_*` 指向的模板是否可读 |
+| 导出的 pes 降级为纯针迹 | 本地模板缺失 | 确认 `data/templates/` 下存在 `tutorial_6-autopunch.pes` 与 `StemAndCandlewick_Sample.pes`（可通过 `/health` 检查 `pes_v9_objects.ready`） |
 | 分区颜色混乱 | 背景没去干净 | 改 `bg_removal: "rembg"` 或换更干净的源图 |
 
 ---
@@ -353,6 +356,10 @@ tail -f /root/pc-relay-dsh/frpc-emb.log
 
 # 本地自测
 curl -s http://127.0.0.1:8100/health
+
+# 批量按最新对象层规则重转全部存量项目
+cd "/root/dsh coding/pet-embroidery-mcp"
+.venv/bin/python scripts/upgrade_existing_projects_v9.py --force
 ```
 
 ---
@@ -363,4 +370,5 @@ curl -s http://127.0.0.1:8100/health
 2. 怀疑泄露立刻执行第 2 节的更换命令
 3. 服务端已关闭本机路径访问（`ALLOW_LOCAL_PATHS=false`），不要为了省事打开
 4. 云主机只开放 80/443，隧道端口仅监听回环，不要额外放行
-5. 长期不使用时停掉服务：`sudo systemctl stop pet-embroidery frpc-emb`
+5. 服务端已内置滑动窗口限流（默认生成 `12/min`、通用 API `120/min`），避免令牌异常暴露时刷光图像模型额度
+6. 长期不使用时停掉服务：`sudo systemctl stop pet-embroidery frpc-emb`
